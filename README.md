@@ -14,7 +14,7 @@ Fish, Bash, Zsh, and PowerShell integrations update the current shell after succ
 
 ## Installation
 
-After envup is published to crates.io:
+Install from crates.io:
 
 ```sh
 cargo install envup
@@ -138,7 +138,7 @@ cargo test --all-targets
 cargo build --release
 ```
 
-Unit and integration tests use temporary config directories and fake platform backends. They do not modify real launchd, systemd, Windows registry, or shell startup state. Real user-session and login behavior on all three operating systems still requires platform verification.
+Unit and integration tests use temporary config directories and fake platform backends. They do not modify real launchd, systemd, Windows registry, or shell startup state. Version 0.1.1 has also been checked through real Windows, Linux, and macOS user-session and new-process entry points. Full logout/login cycles have not been separately exercised.
 
 `ENVUP_CONFIG_DIR` can point to an isolated config directory for local testing. It does not sandbox native `set`, `unset`, or `sync` platform operations.
 
