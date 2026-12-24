@@ -112,3 +112,14 @@ fn shell_protocol_invalid_arguments_do_not_echo_values() {
         .failure()
         .stderr(predicate::str::contains("actual-secret-value").not());
 }
+
+#[test]
+fn base64_shell_protocol_is_powershell_only() {
+    let directory = tempfile::tempdir().unwrap();
+    envup()
+        .env("ENVUP_CONFIG_DIR", directory.path())
+        .args(["__shell-base64", "bash"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only supported for PowerShell"));
+}

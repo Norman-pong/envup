@@ -65,11 +65,11 @@ pub fn render(shell: ShellKind, snapshot: &ShellSnapshot) -> String {
                 output.push_str("';\n");
             }
             ShellKind::Powershell => {
-                output.push_str("[Environment]::SetEnvironmentVariable('");
+                output.push_str("[Zhimingcool.Envup.NativeMethods]::Set('");
                 output.push_str(key);
                 output.push_str("','");
                 output.push_str(&powershell_quote(value));
-                output.push_str("','Process');\n");
+                output.push_str("');\n");
             }
         }
     }
@@ -86,9 +86,9 @@ pub fn render(shell: ShellKind, snapshot: &ShellSnapshot) -> String {
                 output.push_str(";\n");
             }
             ShellKind::Powershell => {
-                output.push_str("[Environment]::SetEnvironmentVariable('");
+                output.push_str("[Zhimingcool.Envup.NativeMethods]::Set('");
                 output.push_str(key);
-                output.push_str("',$null,'Process');\n");
+                output.push_str("',$null);\n");
             }
         }
     }
@@ -193,13 +193,49 @@ else
 fi
 "#;
 
-const POWERSHELL: &str = r#"function envup {
+const POWERSHELL: &str = r#"$envupNativeType = [System.Management.Automation.PSTypeName]'Zhimingcool.Envup.NativeMethods'
+if ($null -eq $envupNativeType.Type) {
+    $envupNativeSource = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace Zhimingcool.Envup {
+    public static class NativeMethods {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetEnvironmentVariableW(string name, string value);
+        public static void Set(string name, string value) {
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT) {
+                if (!SetEnvironmentVariableW(name, value)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+            } else {
+                Environment.SetEnvironmentVariable(name, value, EnvironmentVariableTarget.Process);
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $envupNativeSource -ErrorAction Stop
+}
+Remove-Variable envupNativeType, envupNativeSource -ErrorAction SilentlyContinue
+function envup {
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
     if ($args.Count -gt 0 -and $args[0] -in @('set', 'unset', 'sync')) {
-        $envupOutput = & (Get-Command envup -CommandType Application).Source __shell powershell @args
+        $envupCommand = (Get-Command envup -CommandType Application).Source
+        if ($args[0] -eq 'set' -and $args.Count -eq 3 -and $null -ne $args[2] -and $args[2] -cne '--stdin' -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
+            $envupOutput = $args[2] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
+        } elseif ($args[0] -eq 'set' -and $args.Count -eq 4 -and $args[2] -ceq '--' -and $null -ne $args[3] -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
+            $envupOutput = $args[3] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
+        } elseif ($args[0] -eq 'set' -and ($args -ccontains '--stdin') -and $MyInvocation.ExpectingInput) {
+            $envupOutput = $input | & $envupCommand __shell-base64 powershell @args
+        } else {
+            $envupOutput = & $envupCommand __shell-base64 powershell @args
+        }
         $envupStatus = $LASTEXITCODE
         if ($envupStatus -eq 0 -and $null -ne $envupOutput) {
             try {
-                Invoke-Expression ($envupOutput | Out-String)
+                $envupScript = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($envupOutput | Out-String)))
+                Invoke-Expression $envupScript
                 if (-not $?) {
                     $envupStatus = 1
                 }
@@ -212,11 +248,13 @@ const POWERSHELL: &str = r#"function envup {
         & (Get-Command envup -CommandType Application).Source @args
     }
 }
-$envupOutput = & (Get-Command envup -CommandType Application).Source __shell powershell
+$envupCommand = (Get-Command envup -CommandType Application).Source
+$envupOutput = & $envupCommand __shell-base64 powershell
 $envupStatus = $LASTEXITCODE
 if ($envupStatus -eq 0 -and $null -ne $envupOutput) {
     try {
-        Invoke-Expression ($envupOutput | Out-String)
+        $envupScript = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($envupOutput | Out-String)))
+        Invoke-Expression $envupScript
         if (-not $?) {
             $envupStatus = 1
         }
@@ -225,7 +263,7 @@ if ($envupStatus -eq 0 -and $null -ne $envupOutput) {
     }
 }
 $global:LASTEXITCODE = $envupStatus
-Remove-Variable envupOutput, envupStatus -ErrorAction SilentlyContinue
+Remove-Variable envupCommand, envupOutput, envupStatus, envupScript -ErrorAction SilentlyContinue
 "#;
 
 #[cfg(test)]
@@ -259,8 +297,9 @@ mod tests {
     #[test]
     fn powershell_payload_doubles_single_quotes() {
         let output = render(ShellKind::Powershell, &snapshot());
+        assert!(output.contains("[Zhimingcool.Envup.NativeMethods]::Set('EDITOR'"));
         assert!(output.contains("'a''b $HOME `x` $(x)"));
-        assert!(output.contains("'OLD',$null,'Process'"));
+        assert!(output.contains("'OLD',$null)"));
     }
 
     #[test]

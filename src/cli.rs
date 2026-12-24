@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 
@@ -59,7 +60,11 @@ pub fn main_entry() -> ExitCode {
         return run_normal(args);
     };
     match first {
-        "__shell" => match run_shell(&args[2..]) {
+        "__shell" => match run_shell(&args[2..], false) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => report_error(error),
+        },
+        "__shell-base64" => match run_shell(&args[2..], true) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => report_error(error),
         },
@@ -95,12 +100,17 @@ fn run_command(cli: Cli, shell_assisted: bool) -> Result<app::Outcome> {
     app::execute(cli.command, &store, platform.as_ref(), shell_assisted)
 }
 
-fn run_shell(args: &[OsString]) -> Result<()> {
+fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
     let Some(kind) = args.first().and_then(|arg| arg.to_str()) else {
         return Err(Error::Message("__shell requires a shell name".to_owned()));
     };
     let kind = ShellKind::parse(kind)
         .ok_or_else(|| Error::Message(format!("unsupported shell: {kind}")))?;
+    if base64_encoded && kind != ShellKind::Powershell {
+        return Err(Error::Message(
+            "Base64 shell payloads are only supported for PowerShell".to_owned(),
+        ));
+    }
     let store = Store::discover()?;
 
     if args.len() == 1 {
@@ -108,7 +118,7 @@ fn run_shell(args: &[OsString]) -> Result<()> {
         let config = store.load_config()?;
         let state = store.load_state()?;
         let snapshot = startup_snapshot(&config, &state);
-        print!("{}", shell::render(kind, &snapshot));
+        write_shell_payload(kind, &snapshot, base64_encoded);
         return Ok(());
     }
 
@@ -143,9 +153,18 @@ fn run_shell(args: &[OsString]) -> Result<()> {
     let outcome = run_command(cli, true)?;
     eprint!("{}", outcome.message);
     if let Some(snapshot) = outcome.shell {
-        print!("{}", shell::render(kind, &snapshot));
+        write_shell_payload(kind, &snapshot, base64_encoded);
     }
     Ok(())
+}
+
+fn write_shell_payload(kind: ShellKind, snapshot: &ShellSnapshot, base64_encoded: bool) {
+    let payload = shell::render(kind, snapshot);
+    if base64_encoded {
+        print!("{}", STANDARD.encode(payload));
+    } else {
+        print!("{payload}");
+    }
 }
 
 fn startup_snapshot(config: &Config, state: &State) -> ShellSnapshot {

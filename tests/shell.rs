@@ -200,3 +200,83 @@ mod unix {
         assert!(!directory.path().join("Library").exists());
     }
 }
+
+mod powershell_payload {
+    use std::process::{Command, Stdio};
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use envup::config::{Config, Paths, Store};
+
+    fn program() -> Option<&'static str> {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["powershell", "pwsh"]
+        } else {
+            &["pwsh"]
+        };
+        candidates.iter().copied().find(|program| {
+            Command::new(program)
+                .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    #[test]
+    fn base64_payload_preserves_multiline_unicode_and_empty_values() {
+        let Some(program) = program() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        let marker = directory.path().join("injected");
+        let expected = format!(
+            "a'b $HOME `touch {}` $(touch {})\n世界",
+            marker.display(),
+            marker.display()
+        );
+        let store = Store::new(Paths::from_root(&config_dir));
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), expected.clone());
+        config.variables.insert("EMPTY".to_owned(), String::new());
+        store.save_config(&config).unwrap();
+        let empty_check = if cfg!(windows) {
+            "if ($null -eq $empty -or $empty.Length -ne 0) { exit 23 }\n"
+        } else {
+            ""
+        };
+        let script = String::from(
+            r#"$encoded = & $env:ENVUP_TEST_BINARY __shell-base64 powershell
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($encoded | Out-String)))
+Invoke-Expression $payload
+if (-not $?) { exit 22 }
+$actual = [Environment]::GetEnvironmentVariable('EDITOR', 'Process')
+$empty = [Environment]::GetEnvironmentVariable('EMPTY', 'Process')
+if ($null -eq $actual) { exit 24 }
+"#,
+        ) + empty_check
+            + "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($actual))\n";
+        let output = Command::new(program)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(script)
+            .env("ENVUP_CONFIG_DIR", &config_dir)
+            .env("ENVUP_TEST_BINARY", env!("CARGO_BIN_EXE_envup"))
+            .env_remove("EDITOR")
+            .env_remove("EMPTY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(actual.trim(), STANDARD.encode(expected));
+        assert!(!marker.exists());
+    }
+}
