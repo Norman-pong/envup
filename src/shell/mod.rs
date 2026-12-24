@@ -26,6 +26,22 @@ impl ShellKind {
             Self::Powershell => "powershell",
         }
     }
+
+    pub fn value_candidates() -> Vec<clap_complete::CompletionCandidate> {
+        Self::value_variants()
+            .iter()
+            .filter_map(|kind| kind.to_possible_value())
+            .flat_map(|value| {
+                value
+                    .get_name_and_aliases()
+                    .map(|name| {
+                        clap_complete::CompletionCandidate::new(name)
+                            .help(value.get_help().cloned())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +69,17 @@ pub fn integration(shell: ShellKind) -> &'static str {
         ShellKind::Zsh => ZSH,
         ShellKind::Powershell => POWERSHELL,
     }
+}
+
+pub fn integration_with_completions(shell: ShellKind, completions: &str) -> String {
+    let mut output = match shell {
+        ShellKind::Zsh => ZSH_COMPLETION_BOOTSTRAP,
+        _ => "",
+    }
+    .to_owned();
+    output.push_str(completions);
+    output.push_str(integration(shell));
+    output
 }
 
 pub fn render(shell: ShellKind, snapshot: &ShellSnapshot) -> String {
@@ -122,6 +149,11 @@ fn fish_quote(value: &str) -> String {
 fn powershell_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
+
+const ZSH_COMPLETION_BOOTSTRAP: &str = r#"if (( ! $+functions[compdef] )); then
+    autoload -Uz compinit && compinit -i -D
+fi
+"#;
 
 const FISH: &str = r#"function envup
     switch "$argv[1]"

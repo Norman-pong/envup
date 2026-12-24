@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::cli::Command;
 use crate::config::{Config, State, Store, read_prefix, validate_key, validate_value};
 use crate::error::{Error, Result};
@@ -50,12 +52,26 @@ pub fn execute(
         Command::List { issues } => list(store, platform, issues).map(Outcome::plain),
         Command::Setup { shell, dry_run } => setup(store, platform, shell, dry_run),
         Command::Sync => sync(store, platform, shell_assisted, true),
-        Command::Init { shell: kind } => Ok(Outcome::plain(shell::integration(kind).to_owned())),
-        Command::ImportFish { path } => {
-            let count = crate::migrate::import(&path, store)?;
-            Ok(Outcome::plain(format!(
-                "Imported {count} variables into config; run envup sync to apply them.\n"
+        Command::Init { shell: kind } => {
+            let completions = crate::cli::completion(kind)?;
+            Ok(Outcome::plain(shell::integration_with_completions(
+                kind,
+                &completions,
             )))
+        }
+        Command::ImportFish { path, skip_path } => {
+            let report = crate::migrate::import_with_skip_path(&path, store, skip_path)?;
+            let mut message = String::new();
+            for line in report.skipped_path_lines {
+                message.push_str(&format!(
+                    "Warning: skipped fish_add_path on line {line}; migrate PATH separately.\n"
+                ));
+            }
+            message.push_str(&format!(
+                "Imported {} variables into config; run envup sync to apply them.\n",
+                report.count
+            ));
+            Ok(Outcome::plain(message))
         }
     }
 }
@@ -445,8 +461,7 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
         return Ok("No managed variables.\n".to_owned());
     }
 
-    let key_width = keys.iter().map(|key| key.len()).max().unwrap_or(3).max(3);
-    let mut rows = String::new();
+    let mut rows = Vec::new();
     for key in &keys {
         let desired = config.variables.get(key);
         let process = std::env::var_os(key);
@@ -476,21 +491,18 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
             }
             note.push_str(&error.to_string());
         }
-        rows.push_str(&format!(
-            "{key:<key_width$}  {:<24}  {:<9}  {:<9}  {note}\n",
+        rows.push([
+            key.clone(),
             display_value(&config, key),
-            process_status,
-            session_status,
-        ));
+            process_status.to_owned(),
+            session_status.to_owned(),
+            note,
+        ]);
     }
 
     let mut output = String::new();
     if !rows.is_empty() {
-        output.push_str(&format!(
-            "{:<key_width$}  {:<24}  {:<9}  {:<9}  NOTE\n",
-            "KEY", "VALUE", "SHELL", "SESSION"
-        ));
-        output.push_str(&rows);
+        output.push_str(&render_table(&rows));
     }
     if state.dirty {
         output.push_str("Recovery pending; run `envup sync`.\n");
@@ -507,6 +519,44 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
         output.push_str("No synchronization issues.\n");
     }
     Ok(output)
+}
+
+fn render_table(rows: &[[String; 5]]) -> String {
+    let headers = ["KEY", "VALUE", "SHELL", "SESSION", "NOTE"];
+    let mut widths = headers.map(UnicodeWidthStr::width);
+    for row in rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(UnicodeWidthStr::width(cell.as_str()));
+        }
+    }
+
+    let mut output = String::new();
+    append_table_row(&mut output, &headers, &widths);
+    let separators = widths.map(|width| "-".repeat(width));
+    let separator_cells = separators.each_ref().map(String::as_str);
+    append_table_row(&mut output, &separator_cells, &widths);
+    for row in rows {
+        let cells = row.each_ref().map(String::as_str);
+        append_table_row(&mut output, &cells, &widths);
+    }
+    output
+}
+
+fn append_table_row(output: &mut String, cells: &[&str; 5], widths: &[usize; 5]) {
+    let start = output.len();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            output.push_str("  ");
+        }
+        output.push_str(cell);
+        if index + 1 < cells.len() {
+            let padding = widths[index].saturating_sub(UnicodeWidthStr::width(*cell));
+            output.push_str(&" ".repeat(padding));
+        }
+    }
+    let content_length = output[start..].trim_end_matches(' ').len();
+    output.truncate(start + content_length);
+    output.push('\n');
 }
 
 fn match_status(desired: Option<&str>, actual: Option<&OsStr>) -> &'static str {
@@ -792,6 +842,68 @@ mod tests {
         execute(set_command("A", "value"), &store, &platform, true).unwrap();
         let attempts = platform.recovery_attempts.lock().unwrap();
         assert_eq!(attempts.as_slice(), &[false, true]);
+    }
+
+    #[test]
+    fn list_table_aligns_display_columns_and_underlines_header() {
+        let rows = vec![
+            [
+                "A".to_owned(),
+                "编辑器".to_owned(),
+                "ok".to_owned(),
+                "ok".to_owned(),
+                String::new(),
+            ],
+            [
+                "LONG_KEY".to_owned(),
+                "abcdefghijklmnopqrstuvwxyz123456…".to_owned(),
+                "different".to_owned(),
+                "unknown".to_owned(),
+                "note".to_owned(),
+            ],
+            [
+                "API_TOKEN".to_owned(),
+                "abcd****mnop".to_owned(),
+                "missing".to_owned(),
+                "ok".to_owned(),
+                String::new(),
+            ],
+        ];
+        let output = render_table(&rows);
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 5);
+        assert!(
+            lines[1]
+                .chars()
+                .all(|character| character == '-' || character == ' ')
+        );
+        assert_eq!(lines[1].split("  ").count(), 5);
+        assert!(!lines[2].ends_with(' '));
+
+        let starts = |line: &str, cells: &[&str]| {
+            let mut remainder = line;
+            let mut offset = 0;
+            cells
+                .iter()
+                .map(|cell| {
+                    let relative = remainder.find(*cell).unwrap();
+                    let start = offset + relative;
+                    let display_start = UnicodeWidthStr::width(&line[..start]);
+                    remainder = &remainder[relative + cell.len()..];
+                    offset = start + cell.len();
+                    display_start
+                })
+                .collect::<Vec<_>>()
+        };
+        let header_starts = starts(lines[0], &["KEY", "VALUE", "SHELL", "SESSION", "NOTE"]);
+        for (index, row) in rows.iter().enumerate() {
+            let cells = row.each_ref().map(String::as_str);
+            let count = if row[4].is_empty() { 4 } else { 5 };
+            assert_eq!(
+                starts(lines[index + 2], &cells[..count]),
+                header_starts[..count]
+            );
+        }
     }
 
     #[test]

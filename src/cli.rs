@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::error::ErrorKind;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::env::EnvCompleter;
 
 use crate::app;
 use crate::config::{Config, State, Store};
@@ -26,6 +27,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(about = "Set an environment variable")]
     Set {
         key: String,
         #[arg(
@@ -37,36 +39,78 @@ pub enum Command {
         #[arg(long, conflicts_with = "value")]
         stdin: bool,
     },
-    Unset {
-        key: String,
-    },
+    #[command(about = "Remove an environment variable")]
+    Unset { key: String },
+    #[command(about = "Show synchronization status")]
     List {
         #[arg(long)]
         issues: bool,
     },
     #[command(about = "Install shell integration and synchronize platform integration")]
     Setup {
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            add = clap_complete::ArgValueCandidates::new(ShellKind::value_candidates)
+        )]
         shell: Option<ShellKind>,
         #[arg(long)]
         dry_run: bool,
     },
+    #[command(about = "Apply persistent config to the platform session")]
     Sync,
     #[command(
         hide = true,
         about = "Print shell integration code without changing files (advanced)"
     )]
     Init {
-        #[arg(value_enum)]
+        #[arg(
+            value_enum,
+            add = clap_complete::ArgValueCandidates::new(ShellKind::value_candidates)
+        )]
         shell: ShellKind,
     },
+    #[command(about = "Import a Fish environment file")]
     ImportFish {
+        #[arg(value_hint = clap::ValueHint::FilePath)]
         path: PathBuf,
+        #[arg(long)]
+        skip_path: bool,
     },
+}
+
+pub fn completion(kind: ShellKind) -> Result<String> {
+    let completer: &dyn EnvCompleter = match kind {
+        ShellKind::Fish => &clap_complete::env::Fish,
+        ShellKind::Bash => &clap_complete::env::Bash,
+        ShellKind::Zsh => &clap_complete::env::Zsh,
+        ShellKind::Powershell => &clap_complete::env::Powershell,
+    };
+    let executable = std::env::current_exe()
+        .map_err(|error| Error::Message(format!("cannot locate envup for completion: {error}")))?;
+    let executable = executable.to_str().ok_or_else(|| {
+        Error::Message("the envup executable path must be valid UTF-8".to_owned())
+    })?;
+    let mut output = Vec::new();
+    completer
+        .write_registration("ENVUP_COMPLETE", "envup", "envup", executable, &mut output)
+        .map_err(|error| Error::Message(format!("cannot generate shell completion: {error}")))?;
+    Ok(String::from_utf8(output).expect("clap completion output must be UTF-8"))
 }
 
 pub fn main_entry() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    if std::env::var_os("ENVUP_COMPLETE").is_some() {
+        let current_dir = std::env::current_dir().ok();
+        match clap_complete::CompleteEnv::with_factory(Cli::command)
+            .var("ENVUP_COMPLETE")
+            .try_complete(args.clone(), current_dir.as_deref())
+        {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(error) => return report_clap_error(error),
+        }
+    }
     let Some(first) = args.get(1).and_then(|arg| arg.to_str()) else {
         return run_normal(args);
     };
@@ -90,11 +134,7 @@ pub fn main_entry() -> ExitCode {
 fn run_normal(args: Vec<OsString>) -> ExitCode {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
-        Err(error) => {
-            let code = error.exit_code();
-            let _ = error.print();
-            return ExitCode::from(code.clamp(0, 255) as u8);
-        }
+        Err(error) => return report_clap_error(error),
     };
     match run_command(cli, false) {
         Ok(outcome) => {
@@ -190,6 +230,12 @@ fn run_restore() -> Result<()> {
     app::restore(&store, platform.as_ref())
 }
 
+fn report_clap_error(error: clap::Error) -> ExitCode {
+    let code = error.exit_code();
+    let _ = error.print();
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
 fn report_error(error: Error) -> ExitCode {
     eprintln!("error: {error}");
     ExitCode::FAILURE
@@ -198,6 +244,59 @@ fn report_error(error: Error) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_completion_bypasses_the_shell_wrapper() {
+        let output = completion(ShellKind::Powershell).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let executable = executable.to_str().unwrap();
+        assert!(output.contains(executable), "{output}");
+    }
+
+    #[test]
+    fn dynamic_completion_follows_command_metadata() {
+        let mut command = clap::Command::new("envup")
+            .subcommand(clap::Command::new("internal").hide(true))
+            .subcommand(
+                clap::Command::new("future-command").arg(
+                    clap::Arg::new("future-option")
+                        .long("future-option")
+                        .action(clap::ArgAction::SetTrue),
+                ),
+            );
+        let top = clap_complete::engine::complete(
+            &mut command,
+            vec![OsString::from("envup"), OsString::from("")],
+            1,
+            None,
+        )
+        .unwrap();
+        assert!(
+            top.iter()
+                .any(|candidate| candidate.get_value() == "future-command")
+        );
+        assert!(
+            !top.iter()
+                .any(|candidate| candidate.get_value() == "internal")
+        );
+
+        let options = clap_complete::engine::complete(
+            &mut command,
+            vec![
+                OsString::from("envup"),
+                OsString::from("future-command"),
+                OsString::from(""),
+            ],
+            2,
+            None,
+        )
+        .unwrap();
+        assert!(
+            options
+                .iter()
+                .any(|candidate| candidate.get_value() == "--future-option")
+        );
+    }
 
     #[test]
     fn set_accepts_stdin_and_hyphenated_values() {

@@ -8,20 +8,36 @@ pub fn display_value(config: &Config, key: &str) -> String {
         return "<empty>".to_owned();
     }
     if is_sensitive(config, key, value) {
+        return mask_sensitive(value);
+    }
+    let mut output = String::new();
+    push_escaped(&mut output, value.chars().take(32));
+    if value.chars().count() > 32 {
+        output.push('…');
+    }
+    output
+}
+
+fn mask_sensitive(value: &str) -> String {
+    let length = value.chars().count();
+    if length <= 8 {
         return "********".to_owned();
     }
     let mut output = String::new();
-    for character in value.chars().take(32) {
+    push_escaped(&mut output, value.chars().take(4));
+    output.push_str("****");
+    push_escaped(&mut output, value.chars().skip(length - 4));
+    output
+}
+
+fn push_escaped(output: &mut String, characters: impl Iterator<Item = char>) {
+    for character in characters {
         if character.is_control() {
             output.extend(character.escape_default());
         } else {
             output.push(character);
         }
     }
-    if value.chars().count() > 32 {
-        output.push('…');
-    }
-    output
 }
 
 pub fn is_sensitive(config: &Config, key: &str, value: &str) -> bool {
@@ -67,12 +83,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sensitive_values_do_not_leak_length_or_affixes() {
+    fn sensitive_values_keep_four_characters_at_each_end() {
         let mut config = Config::default();
         config
             .variables
             .insert("API_TOKEN".to_owned(), "abcdefghijklmnop".to_owned());
-        assert_eq!(display_value(&config, "API_TOKEN"), "********");
+        assert_eq!(display_value(&config, "API_TOKEN"), "abcd****mnop");
+
+        for value in ["abcd1wxyz", "abcd12345wxyz"] {
+            config
+                .variables
+                .insert("API_TOKEN".to_owned(), value.to_owned());
+            assert_eq!(display_value(&config, "API_TOKEN"), "abcd****wxyz");
+        }
+
+        config
+            .variables
+            .insert("API_TOKEN".to_owned(), "甲乙丙丁12345戊己庚辛".to_owned());
+        assert_eq!(display_value(&config, "API_TOKEN"), "甲乙丙丁****戊己庚辛");
+    }
+
+    #[test]
+    fn short_sensitive_values_remain_fully_masked() {
+        let mut config = Config::default();
+        for value in ["12345678", "short", "甲乙丙丁"] {
+            config
+                .variables
+                .insert("API_TOKEN".to_owned(), value.to_owned());
+            assert_eq!(display_value(&config, "API_TOKEN"), "********");
+        }
+    }
+
+    #[test]
+    fn sensitive_affixes_escape_control_characters() {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("API_TOKEN".to_owned(), "ab\n\tcdefghijkl".to_owned());
+        assert_eq!(display_value(&config, "API_TOKEN"), "ab\\n\\t****ijkl");
     }
 
     #[test]

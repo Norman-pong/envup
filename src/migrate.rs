@@ -4,14 +4,30 @@ use std::path::Path;
 use crate::config::{Store, validate_key, validate_value};
 use crate::error::{Error, Result, io};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    pub count: usize,
+    pub skipped_path_lines: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct Parsed {
+    variables: BTreeMap<String, String>,
+    skipped_path_lines: Vec<usize>,
+}
+
 pub fn import(path: &Path, store: &Store) -> Result<usize> {
+    import_with_skip_path(path, store, false).map(|report| report.count)
+}
+
+pub fn import_with_skip_path(path: &Path, store: &Store, skip_path: bool) -> Result<ImportReport> {
     let contents = std::fs::read_to_string(path)
         .map_err(|error| io("cannot read Fish environment file", path, error))?;
-    let imported = parse(&contents)?;
+    let parsed = parse_with_skip_path(&contents, skip_path)?;
     let _lock = store.lock()?;
     let mut config = store.load_config()?;
 
-    for (key, value) in &imported {
+    for (key, value) in &parsed.variables {
         if let Some(existing) = config.variables.get(key)
             && existing != value
         {
@@ -21,18 +37,40 @@ pub fn import(path: &Path, store: &Store) -> Result<usize> {
         }
     }
 
-    let count = imported.len();
-    config.variables.extend(imported);
+    let count = parsed.variables.len();
+    config.variables.extend(parsed.variables);
     store.save_config(&config)?;
-    Ok(count)
+    Ok(ImportReport {
+        count,
+        skipped_path_lines: parsed.skipped_path_lines,
+    })
 }
 
 pub fn parse(contents: &str) -> Result<BTreeMap<String, String>> {
+    parse_with_skip_path(contents, false).map(|parsed| parsed.variables)
+}
+
+fn parse_with_skip_path(contents: &str, skip_path: bool) -> Result<Parsed> {
     let mut variables = BTreeMap::new();
+    let mut skipped_path_lines = Vec::new();
     for (index, line) in contents.lines().enumerate() {
         let line_number = index + 1;
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if is_fish_add_path(line) {
+            if !skip_path {
+                return Err(Error::Message(format!(
+                    "unsupported Fish import line {line_number}: fish_add_path requires --skip-path; PATH must be migrated separately"
+                )));
+            }
+            if line.bytes().any(|byte| matches!(byte, b';' | b'|' | b'&')) {
+                return Err(Error::Message(format!(
+                    "unsupported Fish import line {line_number}: compound fish_add_path commands are not supported"
+                )));
+            }
+            skipped_path_lines.push(line_number);
             continue;
         }
         let remainder = line.strip_prefix("set -gx ").ok_or_else(|| {
@@ -57,7 +95,16 @@ pub fn parse(contents: &str) -> Result<BTreeMap<String, String>> {
         validate_value(&value)?;
         variables.insert(key.to_owned(), value);
     }
-    Ok(variables)
+    Ok(Parsed {
+        variables,
+        skipped_path_lines,
+    })
+}
+
+fn is_fish_add_path(line: &str) -> bool {
+    line.strip_prefix("fish_add_path").is_some_and(|remainder| {
+        remainder.is_empty() || remainder.chars().next().is_some_and(char::is_whitespace)
+    })
 }
 
 fn parse_value(input: &str) -> std::result::Result<String, String> {
@@ -67,6 +114,7 @@ fn parse_value(input: &str) -> std::result::Result<String, String> {
     let mut output = String::new();
     let mut chars = input.chars().peekable();
     let mut single_quoted = false;
+    let mut double_quoted = false;
 
     while let Some(character) = chars.next() {
         if single_quoted {
@@ -86,9 +134,34 @@ fn parse_value(input: &str) -> std::result::Result<String, String> {
             continue;
         }
 
+        if double_quoted {
+            match character {
+                '"' => double_quoted = false,
+                '$' => {
+                    return Err(
+                        "unescaped variable or command expansion is not supported; use a literal or escape $ as \\$"
+                            .to_owned(),
+                    );
+                }
+                '\\' => {
+                    let escaped = chars.next().ok_or_else(|| "incomplete escape".to_owned())?;
+                    match escaped {
+                        '"' | '\\' | '$' => output.push(escaped),
+                        '\n' => return Err("line continuations are not supported".to_owned()),
+                        other => {
+                            output.push('\\');
+                            output.push(other);
+                        }
+                    }
+                }
+                character => output.push(character),
+            }
+            continue;
+        }
+
         match character {
             '\'' => single_quoted = true,
-            '"' => return Err("double-quoted values are not supported".to_owned()),
+            '"' => double_quoted = true,
             character if character.is_whitespace() => {
                 if chars.clone().any(|character| !character.is_whitespace()) {
                     return Err("unescaped whitespace or multiple values".to_owned());
@@ -116,6 +189,9 @@ fn parse_value(input: &str) -> std::result::Result<String, String> {
 
     if single_quoted {
         return Err("unterminated single quote".to_owned());
+    }
+    if double_quoted {
+        return Err("unterminated double quote".to_owned());
     }
     Ok(output)
 }
@@ -184,6 +260,63 @@ mod tests {
     fn decodes_fish_control_escapes() {
         let variables = parse("set -gx CONTROL a\\cab\n").unwrap();
         assert_eq!(variables["CONTROL"], "a\u{1}b");
+    }
+
+    #[test]
+    fn parses_literal_double_quoted_fish_values() {
+        let variables = parse(
+            r#"set -gx DOUBLE "hello world"
+set -gx EMPTY_DOUBLE ""
+set -gx ESCAPED "a\$HOME\"b\\c"
+set -gx BACKSLASH "a\nb"
+set -gx CONCAT pre"hello world"'!'
+"#,
+        )
+        .unwrap();
+        assert_eq!(variables["DOUBLE"], "hello world");
+        assert_eq!(variables["EMPTY_DOUBLE"], "");
+        assert_eq!(variables["ESCAPED"], "a$HOME\"b\\c");
+        assert_eq!(variables["BACKSLASH"], "a\\nb");
+        assert_eq!(variables["CONCAT"], "prehello world!");
+    }
+
+    #[test]
+    fn rejects_dynamic_double_quoted_expansions() {
+        for source in [
+            r#"set -gx HOME_COPY "$HOME""#,
+            r#"set -gx SUB "$(touch nope)""#,
+        ] {
+            let error = parse(source).unwrap_err().to_string();
+            assert!(error.contains("line 1"));
+            assert!(error.contains("expansion"));
+        }
+        assert!(parse(r#"set -gx BROKEN "value"#).is_err());
+    }
+
+    #[test]
+    fn skips_only_standalone_fish_add_path_lines_when_requested() {
+        let source =
+            "fish_add_path /example\nset -gx EDITOR nvim\nfish_add_path --prepend '/other path'\n";
+        let error = parse(source).unwrap_err().to_string();
+        assert!(error.contains("line 1"));
+        assert!(error.contains("--skip-path"));
+
+        let parsed = parse_with_skip_path(source, true).unwrap();
+        assert_eq!(parsed.variables["EDITOR"], "nvim");
+        assert_eq!(parsed.skipped_path_lines, vec![1, 3]);
+
+        for source in [
+            "fish_add_path /example; set -gx OTHER value\n",
+            "fish_add_path /example && set -gx OTHER value\n",
+            "fish_add_path /example || set -gx OTHER value\n",
+            "fish_add_path /example | cat\n",
+            "fish_add_path /example &\n",
+        ] {
+            let error = parse_with_skip_path(source, true).unwrap_err().to_string();
+            assert!(error.contains("line 1"));
+            assert!(error.contains("compound"));
+        }
+        assert!(parse_with_skip_path("fish_add_pathology /example\n", true).is_err());
     }
 
     #[test]

@@ -14,11 +14,13 @@ include = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "LICEN
 [dependencies]
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 directories = "6.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 thiserror = "2.0.24"
 toml = "1.2.3"
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

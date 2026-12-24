@@ -63,7 +63,7 @@ fn fish_import_writes_only_the_selected_config_directory() {
     let source = directory.path().join("env-vars.fish");
     fs::write(
         &source,
-        "set -gx EDITOR nvim\nset -gx EMPTY ''\nset -gx SPACED hello\\ world\n",
+        "set -gx EDITOR nvim\nset -gx EMPTY ''\nset -gx SPACED hello\\ world\nset -gx DOUBLE \"hello world\"\nset -gx LITERAL \"\\$HOME\"\n",
     )
     .unwrap();
 
@@ -73,13 +73,79 @@ fn fish_import_writes_only_the_selected_config_directory() {
         .arg(&source)
         .assert()
         .success()
-        .stdout(predicate::str::contains("Imported 3 variables"));
+        .stdout(predicate::str::contains("Imported 5 variables"));
 
     let config = fs::read_to_string(config_dir.join("config.toml")).unwrap();
     assert!(config.contains("EDITOR = \"nvim\""));
     assert!(config.contains("EMPTY = \"\""));
     assert!(config.contains("SPACED = \"hello world\""));
+    assert!(config.contains("DOUBLE = \"hello world\""));
+    assert!(config.contains("LITERAL = \"$HOME\""));
     assert!(!directory.path().join("Library").exists());
+}
+
+#[test]
+fn fish_import_skip_path_is_explicit_idempotent_and_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    let source = directory.path().join("env-vars.fish");
+    fs::write(
+        &source,
+        "fish_add_path /example\nset -gx EDITOR nvim\nfish_add_path --prepend '/other path'\n",
+    )
+    .unwrap();
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .arg("import-fish")
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("line 1"))
+        .stderr(predicate::str::contains("--skip-path"));
+    assert!(!config_dir.join("config.toml").exists());
+
+    for _ in 0..2 {
+        envup()
+            .env("ENVUP_CONFIG_DIR", &config_dir)
+            .args(["import-fish", "--skip-path"])
+            .arg(&source)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "Warning: skipped fish_add_path on line 1",
+            ))
+            .stdout(predicate::str::contains(
+                "Warning: skipped fish_add_path on line 3",
+            ))
+            .stdout(predicate::str::contains("Imported 1 variables"));
+    }
+
+    let config = fs::read_to_string(config_dir.join("config.toml")).unwrap();
+    assert!(config.contains("EDITOR = \"nvim\""));
+    assert!(!config.contains("PATH ="));
+}
+
+#[test]
+fn fish_import_skip_path_rejects_compound_commands_without_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    let source = directory.path().join("env-vars.fish");
+    fs::write(
+        &source,
+        "set -gx EDITOR nvim\nfish_add_path /example; set -gx OTHER value\n",
+    )
+    .unwrap();
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import-fish", "--skip-path"])
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("line 2"))
+        .stderr(predicate::str::contains("compound"));
+    assert!(!config_dir.join("config.toml").exists());
 }
 
 #[test]

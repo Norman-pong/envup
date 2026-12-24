@@ -1,16 +1,56 @@
+use clap::{CommandFactory, ValueEnum};
+use envup::cli::Cli;
+use envup::shell::ShellKind;
+
+fn public_commands() -> Vec<String> {
+    let mut command = Cli::command();
+    command.build();
+    command
+        .get_subcommands()
+        .filter(|subcommand| !subcommand.is_hide_set())
+        .map(|subcommand| subcommand.get_name().to_owned())
+        .collect()
+}
+
+fn shell_values() -> Vec<String> {
+    ShellKind::value_variants()
+        .iter()
+        .filter_map(|kind| kind.to_possible_value())
+        .flat_map(|value| {
+            value
+                .get_name_and_aliases()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 mod unix {
+    use super::{public_commands, shell_values};
     use std::path::Path;
     use std::process::Command;
 
     use envup::config::{Config, Paths, Store};
-    use envup::shell::{self, ShellKind};
+    use envup::shell::ShellKind;
 
     fn payload(shell: &str, config_dir: &Path) -> String {
         let output = assert_cmd::Command::cargo_bin("envup")
             .unwrap()
             .env("ENVUP_CONFIG_DIR", config_dir)
             .args(["__shell", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn integration(kind: ShellKind) -> String {
+        let directory = tempfile::tempdir().unwrap();
+        let output = assert_cmd::Command::cargo_bin("envup")
+            .unwrap()
+            .env("ENVUP_CONFIG_DIR", directory.path())
+            .args(["init", kind.name()])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -61,7 +101,7 @@ mod unix {
             .variables
             .insert(key.to_owned(), "changed".to_owned());
         store.save_config(&config).unwrap();
-        let integration = shell::integration(shell);
+        let integration = integration(shell);
         let script = if readonly && program != "fish" {
             format!("readonly {key}=original\n{integration}")
         } else {
@@ -134,6 +174,139 @@ mod unix {
         assert!(!marker.exists());
     }
 
+    fn completion_output(program: &str, shell: ShellKind, script: &str) -> Option<String> {
+        if !available(program) {
+            return None;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        let integration = integration(shell);
+        let script = format!("{integration}\n{script}");
+        let mut args = match program {
+            "bash" => vec![String::from("--noprofile"), String::from("--norc")],
+            "fish" => vec![String::from("--no-config")],
+            "zsh" => vec![String::from("-f")],
+            _ => Vec::new(),
+        };
+        args.push(String::from("-c"));
+        args.push(script);
+        let output = Command::new(program)
+            .args(args)
+            .env("HOME", directory.path())
+            .env("ZDOTDIR", directory.path())
+            .env("ENVUP_CONFIG_DIR", &config_dir)
+            .env("PATH", isolated_path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        Some(String::from_utf8(output.stdout).unwrap())
+    }
+
+    #[test]
+    fn fish_tab_completion_lists_only_matching_candidates() {
+        let script = format!(
+            "{}\ncomplete -C 'envup '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import-fish --'\n",
+            integration(ShellKind::Fish)
+        );
+        let Some(output) = completion_output("fish", ShellKind::Fish, &script) else {
+            return;
+        };
+        let candidates = output
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect::<Vec<_>>();
+        for candidate in public_commands() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
+        for candidate in shell_values() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
+        assert!(candidates.contains(&"--skip-path"), "{output}");
+        assert!(!candidates.contains(&"init"), "{output}");
+        assert!(!candidates.contains(&"__shell"), "{output}");
+        assert!(!candidates.contains(&"Cargo.toml"), "{output}");
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| **candidate == "set")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn bash_tab_completion_lists_commands_and_shells() {
+        let Some(output) = completion_output(
+            "bash",
+            ShellKind::Bash,
+            r#"complete -p envup
+completion_function="$(complete -p envup | sed -n 's/.*-F \([^ ]*\).*/\1/p')"
+COMP_WORDS=(envup '')
+COMP_CWORD=1
+"$completion_function"
+printf '%s\n' "${COMPREPLY[@]}"
+COMP_WORDS=(envup setup --shell '')
+COMP_CWORD=3
+"$completion_function"
+printf '%s\n' "${COMPREPLY[@]}"
+"#,
+        ) else {
+            return;
+        };
+        assert!(output.contains("-F "), "{output}");
+        let candidates = output.lines().collect::<Vec<_>>();
+        for candidate in public_commands() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
+        for candidate in shell_values() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
+        assert!(!candidates.contains(&"init"), "{output}");
+        assert!(!candidates.contains(&"__shell"), "{output}");
+    }
+
+    #[test]
+    fn zsh_tab_completion_is_registered_and_provides_arguments() {
+        let Some(output) = completion_output(
+            "zsh",
+            ShellKind::Zsh,
+            r#"print -r -- "REGISTERED=${_comps[envup]}"
+_describe() {
+    local array_name="${@[-1]}"
+    print -rl -- "${(@P)array_name}"
+}
+words=(envup '')
+CURRENT=2
+"${_comps[envup]}"
+words=(envup setup --shell '')
+CURRENT=4
+"${_comps[envup]}"
+words=(envup setup '')
+CURRENT=3
+"${_comps[envup]}"
+"#,
+        ) else {
+            return;
+        };
+        assert!(output.contains("REGISTERED=_"), "{output}");
+        assert!(
+            output.contains("set:Set an environment variable"),
+            "{output}"
+        );
+        assert!(
+            output.contains("import-fish:Import a Fish environment file"),
+            "{output}"
+        );
+        for candidate in shell_values() {
+            assert!(output.lines().any(|line| line == candidate), "{output}");
+        }
+        assert!(output.contains("--dry-run"), "{output}");
+        assert!(
+            !output.lines().any(|line| line.starts_with("init:")),
+            "{output}"
+        );
+    }
+
     #[test]
     fn bash_payload_survives_real_shell_evaluation() {
         assert_round_trip("bash", "bash", "printf '%s' ", "");
@@ -202,6 +375,7 @@ mod unix {
 }
 
 mod powershell_payload {
+    use super::{public_commands, shell_values};
     use std::process::{Command, Stdio};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -221,6 +395,62 @@ mod powershell_payload {
                 .status()
                 .is_ok_and(|status| status.success())
         })
+    }
+
+    #[test]
+    fn tab_expansion_lists_public_commands_and_shells() {
+        let Some(program) = program() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let script = String::from(
+            r#"$ErrorActionPreference = 'Stop'
+Invoke-Expression (& $env:ENVUP_TEST_BINARY init powershell | Out-String)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-Expression (& $env:ENVUP_TEST_BINARY init powershell | Out-String)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+function Write-EnvupCompletion([string]$line) {
+    $result = TabExpansion2 -inputScript $line -cursorColumn $line.Length
+    foreach ($match in $result.CompletionMatches) {
+        Write-Output $match.CompletionText
+    }
+}
+Write-EnvupCompletion 'envup '
+Write-EnvupCompletion 'envup setup --shell '
+Write-EnvupCompletion 'envup import-fish '
+"#,
+        );
+        let output = Command::new(program)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(script)
+            .env("ENVUP_CONFIG_DIR", directory.path())
+            .env("ENVUP_TEST_BINARY", env!("CARGO_BIN_EXE_envup"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = String::from_utf8(output.stdout).unwrap();
+        let candidates = output.lines().map(str::trim).collect::<Vec<_>>();
+        for candidate in public_commands() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
+        for candidate in shell_values() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
+        assert!(candidates.contains(&"--skip-path"), "{output}");
+        assert!(!candidates.contains(&"init"), "{output}");
+        assert!(!candidates.contains(&"__shell"), "{output}");
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| **candidate == "set")
+                .count(),
+            1
+        );
     }
 
     #[test]
