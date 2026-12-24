@@ -316,7 +316,7 @@ mod tests {
         );
         assert_eq!(parse_environment_value("$'a\\nb'").unwrap(), "a\nb");
         assert_eq!(parse_environment_value("$'a\\'b'").unwrap(), "a'b");
-        assert_eq!(parse_environment_value("$'\\x41\\0101'").unwrap(), "AA");
+        assert_eq!(parse_environment_value("$'\\x41\\101'").unwrap(), "AA");
         assert_eq!(parse_environment_value("C:\\tools").unwrap(), "C:\\tools");
     }
 
