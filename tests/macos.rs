@@ -1,0 +1,138 @@
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        home: PathBuf,
+        config: PathBuf,
+        log: PathBuf,
+        state: PathBuf,
+        path: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let home = directory.path().join("home");
+            let config = directory.path().join("config");
+            let bin = directory.path().join("bin");
+            let log = directory.path().join("launchctl.log");
+            let state = directory.path().join("loaded");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&bin).unwrap();
+            let launchctl = bin.join("launchctl");
+            fs::write(
+                &launchctl,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ENVUP_TEST_LOG\"\nif [ \"$1\" = print ]; then\n    if [ -f \"$ENVUP_TEST_STATE\" ]; then\n        exit 0\n    fi\n    exit 1\nfi\nif [ \"$1\" = bootout ]; then\n    if [ \"$ENVUP_TEST_MODE\" = fail_bootout ]; then\n        exit 1\n    fi\n    rm -f \"$ENVUP_TEST_STATE\"\n    exit 0\nfi\nif [ \"$1\" = bootstrap ]; then\n    : > \"$ENVUP_TEST_STATE\"\nfi\nexit 0\n",
+            )
+            .unwrap();
+            let mut permissions = fs::metadata(&launchctl).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&launchctl, permissions).unwrap();
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            Self {
+                _directory: directory,
+                home,
+                config,
+                log,
+                state,
+                path,
+            }
+        }
+
+        fn command(&self) -> Command {
+            let mut command = Command::cargo_bin("envup").unwrap();
+            command
+                .env("HOME", &self.home)
+                .env("ENVUP_CONFIG_DIR", &self.config)
+                .env("ENVUP_TEST_LOG", &self.log)
+                .env("ENVUP_TEST_STATE", &self.state)
+                .env("PATH", &self.path);
+            command
+        }
+
+        fn plist(&self) -> PathBuf {
+            self.home
+                .join("Library/LaunchAgents/com.zhimingcool.envup.plist")
+        }
+    }
+
+    #[test]
+    fn set_uses_isolated_launchctl_and_detects_missing_agent() {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .args(["set", "EDITOR", "nvim"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("EDITOR set"));
+
+        let config = fs::read_to_string(fixture.config.join("config.toml")).unwrap();
+        assert!(config.contains("EDITOR = \"nvim\""));
+        let agent = fs::read_to_string(fixture.plist()).unwrap();
+        assert!(agent.contains("com.zhimingcool.envup"));
+        assert!(agent.contains("__restore"));
+        let log = fs::read_to_string(&fixture.log).unwrap();
+        assert!(log.contains("setenv EDITOR nvim"));
+        assert!(log.contains("bootstrap gui/"));
+
+        fs::remove_file(fixture.plist()).unwrap();
+        fixture
+            .command()
+            .args(["list", "--issues"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("LaunchAgent is missing"));
+    }
+
+    #[test]
+    fn failed_reload_is_retried_after_plist_stops_changing() {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .args(["set", "EDITOR", "nvim"])
+            .assert()
+            .success();
+        let mut contents = fs::read_to_string(fixture.plist()).unwrap();
+        contents.push('\n');
+        fs::write(fixture.plist(), contents).unwrap();
+
+        fixture
+            .command()
+            .env("ENVUP_TEST_MODE", "fail_bootout")
+            .arg("sync")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("unload LaunchAgent"));
+        fixture.command().arg("sync").assert().success();
+
+        let log = fs::read_to_string(&fixture.log).unwrap();
+        assert_eq!(log.matches("bootout").count(), 2);
+        assert!(fixture.state.exists());
+    }
+
+    #[test]
+    fn unmanaged_plist_is_not_overwritten() {
+        let fixture = Fixture::new();
+        let plist = fixture.plist();
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        fs::write(&plist, "<plist></plist>").unwrap();
+        fixture
+            .command()
+            .args(["set", "EDITOR", "nvim"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("unmanaged LaunchAgent"));
+        assert_eq!(fs::read_to_string(plist).unwrap(), "<plist></plist>");
+    }
+}

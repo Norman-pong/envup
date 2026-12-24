@@ -1,0 +1,101 @@
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+
+    #[test]
+    fn set_uses_isolated_systemctl_and_environment_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let config = directory.path().join("config");
+        let bin = directory.path().join("bin");
+        let log = directory.path().join("systemctl.log");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let systemctl = bin.join("systemctl");
+        fs::write(
+            &systemctl,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ENVUP_TEST_LOG\"\nif [ \"$2\" = daemon-reload ] && [ \"$ENVUP_TEST_MODE\" = fail_reload ]; then\n    exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&systemctl).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&systemctl, permissions).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let mut command = Command::cargo_bin("envup").unwrap();
+        command
+            .env("HOME", &home)
+            .env("ENVUP_CONFIG_DIR", &config)
+            .env("ENVUP_TEST_LOG", &log)
+            .env("PATH", &path)
+            .args(["set", "EDITOR", "nvim"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("EDITOR set"));
+
+        let config_contents = fs::read_to_string(config.join("config.toml")).unwrap();
+        assert!(config_contents.contains("EDITOR = \"nvim\""));
+        let environment =
+            fs::read_to_string(directory.path().join("environment.d/60-envup.conf")).unwrap();
+        assert_eq!(environment, "EDITOR=\"nvim\"\n");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("--user set-environment EDITOR=nvim"));
+        assert!(log.contains("--user daemon-reload"));
+    }
+
+    #[test]
+    fn failed_generator_reload_is_retried_when_file_is_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let config = directory.path().join("config");
+        let bin = directory.path().join("bin");
+        let log = directory.path().join("systemctl.log");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let systemctl = bin.join("systemctl");
+        fs::write(
+            &systemctl,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ENVUP_TEST_LOG\"\nif [ \"$2\" = daemon-reload ] && [ \"$ENVUP_TEST_MODE\" = fail_reload ]; then\n    exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&systemctl).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&systemctl, permissions).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let mut command = Command::cargo_bin("envup").unwrap();
+        command
+            .env("HOME", &home)
+            .env("ENVUP_CONFIG_DIR", &config)
+            .env("ENVUP_TEST_LOG", &log)
+            .env("ENVUP_TEST_MODE", "fail_reload")
+            .env("PATH", &path)
+            .args(["set", "EDITOR", "nvim"])
+            .assert()
+            .failure();
+
+        let mut command = Command::cargo_bin("envup").unwrap();
+        command
+            .env("HOME", &home)
+            .env("ENVUP_CONFIG_DIR", &config)
+            .env("ENVUP_TEST_LOG", &log)
+            .env("PATH", &path)
+            .arg("sync")
+            .assert()
+            .success();
+        let log = fs::read_to_string(log).unwrap();
+        assert_eq!(log.matches("daemon-reload").count(), 2);
+    }
+}

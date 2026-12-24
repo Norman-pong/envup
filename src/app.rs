@@ -1,0 +1,774 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+
+use crate::cli::Command;
+use crate::config::{Config, State, Store, read_prefix, validate_key, validate_value};
+use crate::error::{Error, Result};
+use crate::platform::Platform;
+use crate::redact::display_value;
+use crate::shell::{self, ShellSnapshot};
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub message: String,
+    pub shell: Option<ShellSnapshot>,
+}
+
+impl Outcome {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            shell: None,
+        }
+    }
+}
+
+pub fn execute(
+    command: Command,
+    store: &Store,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+) -> Result<Outcome> {
+    match command {
+        Command::Set { key, value, stdin } => {
+            let value = match (value, stdin) {
+                (Some(_), true) => {
+                    return Err(Error::Message(
+                        "VALUE and --stdin cannot be used together".to_owned(),
+                    ));
+                }
+                (Some(value), false) => value,
+                (None, true) => read_prefix(std::io::stdin().lock())?,
+                (None, false) => {
+                    return Err(Error::Message("set requires VALUE or --stdin".to_owned()));
+                }
+            };
+            set(&key, &value, store, platform, shell_assisted)
+        }
+        Command::Unset { key } => unset(&key, store, platform, shell_assisted),
+        Command::List { issues } => list(store, platform, issues).map(Outcome::plain),
+        Command::Sync => sync(store, platform, shell_assisted, true),
+        Command::Init { shell: kind } => Ok(Outcome::plain(shell::integration(kind).to_owned())),
+        Command::ImportFish { path } => {
+            let count = crate::migrate::import(&path, store)?;
+            Ok(Outcome::plain(format!(
+                "Imported {count} variables into config; run envup sync to apply them.\n"
+            )))
+        }
+    }
+}
+
+pub fn restore(store: &Store, platform: &dyn Platform) -> Result<()> {
+    sync(store, platform, true, false).map(|_| ())
+}
+
+fn set(
+    key: &str,
+    value: &str,
+    store: &Store,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+) -> Result<Outcome> {
+    validate_key(key)?;
+    validate_value(value)?;
+    let executable = executable()?;
+    let _lock = store.lock()?;
+    let mut config = store.load_config()?;
+    let mut state = store.load_state()?;
+    platform.preflight(store.paths())?;
+    let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
+    let recovering = state.dirty;
+    let previous = managed_keys(&config, &state);
+    config.variables.insert(key.to_owned(), value.to_owned());
+    store.save_config(&config)?;
+    let mut report = Report::default();
+    report
+        .successes
+        .push(format!("persistent config: {key} saved"));
+    record_result(
+        &mut report,
+        platform.name(),
+        "set",
+        &key,
+        platform.set(&key, value),
+    );
+    record_result(
+        &mut report,
+        platform.name(),
+        "install integration",
+        &key,
+        platform.install(&config, store.paths(), &executable, recovering),
+    );
+    complete_mutation_state(
+        &config,
+        &mut state,
+        &previous,
+        report.failures.is_empty(),
+        &key,
+        true,
+    );
+    record_result(
+        &mut report,
+        "envup",
+        "save recovery state",
+        &key,
+        store.save_state(&state),
+    );
+
+    if !report.failures.is_empty() {
+        return Err(partial_error(&key, report));
+    }
+    Ok(mutation_outcome(
+        format!("{key} set"),
+        platform,
+        shell_assisted,
+        &config,
+        &previous,
+    ))
+}
+
+fn unset(
+    key: &str,
+    store: &Store,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+) -> Result<Outcome> {
+    validate_key(key)?;
+    let executable = executable()?;
+    let _lock = store.lock()?;
+    let mut config = store.load_config()?;
+    let mut state = store.load_state()?;
+    platform.preflight(store.paths())?;
+    let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
+    let recovering = state.dirty;
+    let previous = managed_keys(&config, &state);
+    config.variables.remove(&key);
+    config.sensitive.remove(&key);
+    store.save_config(&config)?;
+    let mut report = Report::default();
+    report
+        .successes
+        .push(format!("persistent config: {key} saved"));
+    record_result(
+        &mut report,
+        platform.name(),
+        "unset",
+        &key,
+        platform.unset(&key),
+    );
+    record_result(
+        &mut report,
+        platform.name(),
+        "install integration",
+        &key,
+        platform.install(&config, store.paths(), &executable, recovering),
+    );
+    complete_mutation_state(
+        &config,
+        &mut state,
+        &previous,
+        report.failures.is_empty(),
+        &key,
+        false,
+    );
+    record_result(
+        &mut report,
+        "envup",
+        "save recovery state",
+        &key,
+        store.save_state(&state),
+    );
+
+    if !report.failures.is_empty() {
+        return Err(partial_error(&key, report));
+    }
+    Ok(mutation_outcome(
+        format!("{key} unset"),
+        platform,
+        shell_assisted,
+        &config,
+        &previous,
+    ))
+}
+
+fn sync(
+    store: &Store,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+    install: bool,
+) -> Result<Outcome> {
+    let executable = executable()?;
+    let _lock = store.lock()?;
+    let config = store.load_config()?;
+    let mut state = store.load_state()?;
+    platform.preflight(store.paths())?;
+    let recovering = state.dirty;
+    let previous = managed_keys(&config, &state);
+    let mut report = Report::default();
+
+    for key in &previous {
+        match config.variables.get(key) {
+            Some(value) => record_result(
+                &mut report,
+                platform.name(),
+                "set",
+                key,
+                platform.set(key, value),
+            ),
+            None => record_result(
+                &mut report,
+                platform.name(),
+                "unset",
+                key,
+                platform.unset(key),
+            ),
+        }
+    }
+
+    if install {
+        record_result(
+            &mut report,
+            platform.name(),
+            "install integration",
+            "sync",
+            platform.install(&config, store.paths(), &executable, recovering),
+        );
+    }
+
+    complete_sync_state(&config, &mut state, &previous, report.failures.is_empty());
+    record_result(
+        &mut report,
+        "envup",
+        "save recovery state",
+        "sync",
+        store.save_state(&state),
+    );
+
+    if !report.failures.is_empty() {
+        return Err(partial_error("sync", report));
+    }
+    Ok(mutation_outcome(
+        format!("{} variables synchronized", config.variables.len()),
+        platform,
+        shell_assisted,
+        &config,
+        &previous,
+    ))
+}
+
+fn complete_mutation_state(
+    config: &Config,
+    state: &mut State,
+    previous: &BTreeSet<String>,
+    complete: bool,
+    key: &str,
+    insert: bool,
+) {
+    if complete {
+        state.managed_keys.clone_from(previous);
+        if insert {
+            state.managed_keys.insert(key.to_owned());
+        } else {
+            state.managed_keys.remove(key);
+        }
+    } else {
+        state.managed_keys.clone_from(previous);
+        state.managed_keys.extend(config.variables.keys().cloned());
+        state.dirty = true;
+    }
+}
+
+fn complete_sync_state(
+    config: &Config,
+    state: &mut State,
+    previous: &BTreeSet<String>,
+    complete: bool,
+) {
+    if complete {
+        state.managed_keys = config.variables.keys().cloned().collect();
+        state.dirty = false;
+    } else {
+        state.managed_keys.clone_from(previous);
+        state.managed_keys.extend(config.variables.keys().cloned());
+        state.dirty = true;
+    }
+}
+
+fn mutation_outcome(
+    action: String,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+    config: &Config,
+    previous: &BTreeSet<String>,
+) -> Outcome {
+    let message = if shell_assisted {
+        format!("{action}\n")
+    } else {
+        format!(
+            "✓ {action} in config and {}; current shell was not updated\n",
+            platform.name()
+        )
+    };
+    Outcome {
+        message,
+        shell: Some(ShellSnapshot::new(config, previous)),
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    successes: Vec<String>,
+    failures: Vec<String>,
+}
+
+fn partial_error(key: &str, report: Report) -> Error {
+    let mut message = format!("{key} synchronization is incomplete:");
+    if !report.successes.is_empty() {
+        message.push_str("\n  succeeded:\n    - ");
+        message.push_str(&report.successes.join("\n    - "));
+    }
+    message.push_str("\n  failed:\n    - ");
+    message.push_str(&report.failures.join("\n    - "));
+    message.push_str("\n  skipped:\n    - current shell update");
+    message.push_str("\nRun `envup sync` to recover.");
+    Error::Message(message)
+}
+
+fn record_result(report: &mut Report, platform: &str, action: &str, key: &str, result: Result<()>) {
+    let target = format!("{platform} {action} for {key}");
+    match result {
+        Ok(()) => report.successes.push(target),
+        Err(error) => report.failures.push(format!("{target}: {error}")),
+    }
+}
+
+fn canonical_key(config: &Config, state: &State, key: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        return config
+            .variables
+            .keys()
+            .chain(state.managed_keys.iter())
+            .find(|candidate| candidate.eq_ignore_ascii_case(key))
+            .cloned()
+            .unwrap_or_else(|| key.to_owned());
+    }
+    key.to_owned()
+}
+
+fn managed_keys(config: &Config, state: &State) -> BTreeSet<String> {
+    let mut keys = state.managed_keys.clone();
+    keys.extend(config.variables.keys().cloned());
+    keys
+}
+
+fn executable() -> Result<std::path::PathBuf> {
+    std::env::current_exe()
+        .map_err(|error| Error::Message(format!("cannot locate envup executable: {error}")))
+}
+
+fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<String> {
+    let _lock = store.lock()?;
+    let config = store.load_config()?;
+    let state = store.load_state()?;
+    let keys = managed_keys(&config, &state);
+    let executable = executable()?;
+    let integration_issue = match platform.integration_status(&config, store.paths(), &executable) {
+        Ok(issue) => issue,
+        Err(error) => Some(error.to_string()),
+    };
+    if keys.is_empty() && !state.dirty && integration_issue.is_none() {
+        return Ok("No managed variables.\n".to_owned());
+    }
+
+    let key_width = keys.iter().map(|key| key.len()).max().unwrap_or(3).max(3);
+    let mut rows = String::new();
+    for key in &keys {
+        let desired = config.variables.get(key);
+        let process = std::env::var_os(key);
+        let process_status = match_status(desired.map(String::as_str), process.as_deref());
+        let session = platform.get(key);
+        let session_status = match &session {
+            Ok(actual) => match_status(
+                desired.map(String::as_str),
+                actual.as_deref().map(OsStr::new),
+            ),
+            Err(_) => "unknown",
+        };
+        let pending = state.managed_keys.contains(key) != desired.is_some();
+        let issue = process_status != "ok" && process_status != "cleared"
+            || session_status != "ok" && session_status != "cleared"
+            || pending;
+        if issues_only && !issue {
+            continue;
+        }
+        let mut note = String::new();
+        if pending {
+            note.push_str("configuration changed; run sync");
+        }
+        if let Err(error) = &session {
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str(&error.to_string());
+        }
+        rows.push_str(&format!(
+            "{key:<key_width$}  {:<24}  {:<9}  {:<9}  {note}\n",
+            display_value(&config, key),
+            process_status,
+            session_status,
+        ));
+    }
+
+    let mut output = String::new();
+    if !rows.is_empty() {
+        output.push_str(&format!(
+            "{:<key_width$}  {:<24}  {:<9}  {:<9}  NOTE\n",
+            "KEY", "VALUE", "SHELL", "SESSION"
+        ));
+        output.push_str(&rows);
+    }
+    if state.dirty {
+        output.push_str("Recovery pending; run `envup sync`.\n");
+    }
+    if let Some(issue) = &integration_issue {
+        output.push_str(&format!("Integration: {issue}\n"));
+    }
+    if issues_only && rows.is_empty() && !state.dirty && integration_issue.is_none() {
+        output.push_str("No synchronization issues.\n");
+    }
+    Ok(output)
+}
+
+fn match_status(desired: Option<&str>, actual: Option<&OsStr>) -> &'static str {
+    match (desired, actual) {
+        (Some(desired), Some(actual)) if actual == OsStr::new(desired) => "ok",
+        (Some(_), Some(_)) => "different",
+        (Some(_), None) => "missing",
+        (None, Some(_)) => "stale",
+        (None, None) => "cleared",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::config::Paths;
+
+    #[derive(Default)]
+    struct FakePlatform {
+        values: Mutex<BTreeMap<String, String>>,
+        failures: Mutex<BTreeSet<String>>,
+        installs: Mutex<usize>,
+        recovery_attempts: Mutex<Vec<bool>>,
+        integration_issue: Mutex<Option<String>>,
+        case_insensitive: bool,
+    }
+
+    impl FakePlatform {
+        fn fail(&self, operation: &str) {
+            self.failures.lock().unwrap().insert(operation.to_owned());
+        }
+    }
+
+    impl Platform for FakePlatform {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn keys_are_case_insensitive(&self) -> bool {
+            self.case_insensitive
+        }
+
+        fn preflight(&self, _paths: &Paths) -> Result<()> {
+            if self.failures.lock().unwrap().contains("preflight") {
+                Err(Error::Message("injected preflight failure".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            Ok(self.values.lock().unwrap().get(key).cloned())
+        }
+
+        fn set(&self, key: &str, value: &str) -> Result<()> {
+            if self.failures.lock().unwrap().contains("set") {
+                return Err(Error::Message("injected set failure".to_owned()));
+            }
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+
+        fn unset(&self, key: &str) -> Result<()> {
+            if self.failures.lock().unwrap().contains("unset") {
+                return Err(Error::Message("injected unset failure".to_owned()));
+            }
+            self.values.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        fn install(
+            &self,
+            _config: &Config,
+            _paths: &Paths,
+            _executable: &Path,
+            recovering: bool,
+        ) -> Result<()> {
+            self.recovery_attempts.lock().unwrap().push(recovering);
+            if self.failures.lock().unwrap().contains("install") {
+                return Err(Error::Message("injected install failure".to_owned()));
+            }
+            *self.installs.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn integration_status(
+            &self,
+            _config: &Config,
+            _paths: &Paths,
+            _executable: &Path,
+        ) -> Result<Option<String>> {
+            Ok(self.integration_issue.lock().unwrap().clone())
+        }
+    }
+
+    fn set_command(key: &str, value: &str) -> Command {
+        Command::Set {
+            key: key.to_owned(),
+            value: Some(value.to_owned()),
+            stdin: false,
+        }
+    }
+
+    #[test]
+    fn set_and_unset_update_config_platform_and_shell_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        let outcome = execute(set_command("EDITOR", "nvim"), &store, &platform, true).unwrap();
+        assert_eq!(platform.values.lock().unwrap()["EDITOR"], "nvim");
+        assert_eq!(outcome.shell.unwrap().values["EDITOR"], "nvim");
+
+        let outcome = execute(
+            Command::Unset {
+                key: "EDITOR".to_owned(),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert!(!platform.values.lock().unwrap().contains_key("EDITOR"));
+        assert!(outcome.shell.unwrap().unset.contains("EDITOR"));
+        assert!(
+            !store
+                .load_config()
+                .unwrap()
+                .variables
+                .contains_key("EDITOR")
+        );
+    }
+
+    #[test]
+    fn sync_clears_keys_removed_directly_from_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        execute(set_command("OLD", "value"), &store, &platform, true).unwrap();
+        let mut config = store.load_config().unwrap();
+        config.variables.remove("OLD");
+        store.save_config(&config).unwrap();
+
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        assert!(!platform.values.lock().unwrap().contains_key("OLD"));
+        assert!(!store.load_state().unwrap().managed_keys.contains("OLD"));
+    }
+
+    #[test]
+    fn partial_failure_preserves_recovery_state_and_does_not_return_shell_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        platform.fail("set");
+        let error = execute(
+            set_command("API_TOKEN", "actual-secret-value"),
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("synchronization is incomplete"));
+        assert!(error.contains("persistent config: API_TOKEN saved"));
+        assert!(error.contains("current shell update"));
+        assert!(!error.contains("actual-secret-value"));
+        assert!(store.load_state().unwrap().dirty);
+        assert!(
+            store
+                .load_config()
+                .unwrap()
+                .variables
+                .contains_key("API_TOKEN")
+        );
+    }
+
+    #[test]
+    fn sync_is_idempotent_and_supports_empty_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        execute(set_command("EMPTY", ""), &store, &platform, true).unwrap();
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        assert_eq!(platform.values.lock().unwrap()["EMPTY"], "");
+        assert_eq!(store.load_config().unwrap().variables["EMPTY"], "");
+        assert!(!store.load_state().unwrap().dirty);
+    }
+
+    #[test]
+    fn successful_set_preserves_other_pending_deletions() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        execute(set_command("OLD", "value"), &store, &platform, true).unwrap();
+        platform.fail("unset");
+        assert!(
+            execute(
+                Command::Unset {
+                    key: "OLD".to_owned(),
+                },
+                &store,
+                &platform,
+                true,
+            )
+            .is_err()
+        );
+        platform.failures.lock().unwrap().clear();
+
+        execute(set_command("OTHER", "value"), &store, &platform, true).unwrap();
+        assert!(store.load_state().unwrap().managed_keys.contains("OLD"));
+        assert!(platform.values.lock().unwrap().contains_key("OLD"));
+
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        assert!(!platform.values.lock().unwrap().contains_key("OLD"));
+        assert!(!store.load_state().unwrap().dirty);
+    }
+
+    #[test]
+    fn successful_sync_clears_previous_dirty_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        platform.fail("install");
+        assert!(execute(set_command("A", "1"), &store, &platform, true).is_err());
+        platform.failures.lock().unwrap().clear();
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        assert!(!store.load_state().unwrap().dirty);
+    }
+
+    #[test]
+    fn case_insensitive_platform_unsets_the_existing_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform {
+            case_insensitive: true,
+            ..FakePlatform::default()
+        };
+        execute(set_command("Path", "value"), &store, &platform, true).unwrap();
+        execute(set_command("PATH", "updated"), &store, &platform, true).unwrap();
+        assert_eq!(store.load_config().unwrap().variables.len(), 1);
+        assert_eq!(store.load_config().unwrap().variables["Path"], "updated");
+        let outcome = execute(
+            Command::Unset {
+                key: "path".to_owned(),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert!(!store.load_config().unwrap().variables.contains_key("Path"));
+        assert!(!platform.values.lock().unwrap().contains_key("Path"));
+        assert!(outcome.shell.unwrap().unset.contains("Path"));
+        assert!(!store.load_state().unwrap().managed_keys.contains("Path"));
+    }
+
+    #[test]
+    fn preflight_failure_does_not_write_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        platform.fail("preflight");
+        assert!(execute(set_command("A", "value"), &store, &platform, true).is_err());
+        assert!(!store.paths().config_file().exists());
+        assert!(platform.values.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn integration_recovery_uses_the_dirty_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        platform.fail("install");
+        assert!(execute(set_command("A", "value"), &store, &platform, true).is_err());
+        platform.failures.lock().unwrap().clear();
+        execute(set_command("A", "value"), &store, &platform, true).unwrap();
+        let attempts = platform.recovery_attempts.lock().unwrap();
+        assert_eq!(attempts.as_slice(), &[false, true]);
+    }
+
+    #[test]
+    fn list_issues_reports_integration_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        *platform.integration_issue.lock().unwrap() = Some("test integration drift".to_owned());
+        let outcome = execute(Command::List { issues: true }, &store, &platform, false).unwrap();
+        assert!(
+            outcome
+                .message
+                .contains("Integration: test integration drift")
+        );
+    }
+
+    #[test]
+    fn concurrent_updates_do_not_lose_config_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(Paths::from_root(directory.path())));
+        let platform = Arc::new(FakePlatform::default());
+        let mut threads = Vec::new();
+        for index in 0..8 {
+            let store = Arc::clone(&store);
+            let platform = Arc::clone(&platform);
+            threads.push(std::thread::spawn(move || {
+                execute(
+                    set_command(&format!("KEY_{index}"), &index.to_string()),
+                    &store,
+                    platform.as_ref(),
+                    true,
+                )
+                .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(store.load_config().unwrap().variables.len(), 8);
+        assert_eq!(platform.values.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn status_distinguishes_empty_from_missing() {
+        assert_eq!(match_status(Some(""), Some(OsStr::new(""))), "ok");
+        assert_eq!(match_status(Some(""), None), "missing");
+        assert_eq!(match_status(None, Some(OsStr::new(""))), "stale");
+        assert_eq!(match_status(None, None), "cleared");
+    }
+}

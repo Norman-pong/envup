@@ -1,0 +1,277 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use clap::ValueEnum;
+
+use crate::config::Config;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellKind {
+    Fish,
+    Bash,
+    Zsh,
+    #[value(alias = "pwsh")]
+    Powershell,
+}
+
+impl ShellKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::from_str(value, true).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellSnapshot {
+    pub values: BTreeMap<String, String>,
+    pub unset: BTreeSet<String>,
+}
+
+impl ShellSnapshot {
+    pub fn new(config: &Config, previous_keys: &BTreeSet<String>) -> Self {
+        Self {
+            values: config.variables.clone(),
+            unset: previous_keys
+                .difference(&config.variables.keys().cloned().collect())
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+pub fn integration(shell: ShellKind) -> &'static str {
+    match shell {
+        ShellKind::Fish => FISH,
+        ShellKind::Bash => BASH,
+        ShellKind::Zsh => ZSH,
+        ShellKind::Powershell => POWERSHELL,
+    }
+}
+
+pub fn render(shell: ShellKind, snapshot: &ShellSnapshot) -> String {
+    let mut output = String::new();
+    for (key, value) in &snapshot.values {
+        match shell {
+            ShellKind::Fish => {
+                output.push_str("set -gx ");
+                output.push_str(key);
+                output.push_str(" '");
+                output.push_str(&fish_quote(value));
+                output.push_str("';\n");
+            }
+            ShellKind::Bash | ShellKind::Zsh => {
+                output.push_str("export ");
+                output.push_str(key);
+                output.push_str("='");
+                output.push_str(&posix_quote(value));
+                output.push_str("';\n");
+            }
+            ShellKind::Powershell => {
+                output.push_str("[Environment]::SetEnvironmentVariable('");
+                output.push_str(key);
+                output.push_str("','");
+                output.push_str(&powershell_quote(value));
+                output.push_str("','Process');\n");
+            }
+        }
+    }
+    for key in &snapshot.unset {
+        match shell {
+            ShellKind::Fish => {
+                output.push_str("set -e ");
+                output.push_str(key);
+                output.push_str(";\n");
+            }
+            ShellKind::Bash | ShellKind::Zsh => {
+                output.push_str("unset ");
+                output.push_str(key);
+                output.push_str(";\n");
+            }
+            ShellKind::Powershell => {
+                output.push_str("[Environment]::SetEnvironmentVariable('");
+                output.push_str(key);
+                output.push_str("',$null,'Process');\n");
+            }
+        }
+    }
+    output
+}
+
+fn posix_quote(value: &str) -> String {
+    value.replace('\'', "'\"'\"'")
+}
+
+fn fish_quote(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn powershell_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+const FISH: &str = r#"function envup
+    switch "$argv[1]"
+        case set unset sync
+            command envup __shell fish $argv | source
+            set -l envup_pipestatus $pipestatus
+            if test $envup_pipestatus[1] -ne 0
+                return $envup_pipestatus[1]
+            end
+            return $envup_pipestatus[2]
+        case '*'
+            command envup $argv
+    end
+end
+command envup __shell fish | source
+set -l envup_pipestatus $pipestatus
+if test $envup_pipestatus[1] -ne 0
+    false
+else if test $envup_pipestatus[2] -ne 0
+    false
+end
+"#;
+
+const BASH: &str = r#"envup() {
+    case "${1-}" in
+        set|unset|sync)
+            local envup_output envup_status
+            envup_output="$(command envup __shell bash "$@")"
+            envup_status=$?
+            if [ "$envup_status" -eq 0 ]; then
+                eval "$envup_output"
+                envup_status=$?
+            fi
+            return "$envup_status"
+            ;;
+        *)
+            command envup "$@"
+            ;;
+    esac
+}
+if envup_output="$(command envup __shell bash)"; then
+    eval "$envup_output"
+    envup_status=$?
+else
+    envup_status=$?
+fi
+unset envup_output
+if [ "$envup_status" -eq 0 ]; then
+    unset envup_status
+else
+    unset envup_status
+    false
+fi
+"#;
+
+const ZSH: &str = r#"envup() {
+    case "${1-}" in
+        set|unset|sync)
+            local envup_output envup_status
+            envup_output="$(command envup __shell zsh "$@")"
+            envup_status=$?
+            if [ "$envup_status" -eq 0 ]; then
+                eval "$envup_output"
+                envup_status=$?
+            fi
+            return "$envup_status"
+            ;;
+        *)
+            command envup "$@"
+            ;;
+    esac
+}
+if envup_output="$(command envup __shell zsh)"; then
+    eval "$envup_output"
+    envup_status=$?
+else
+    envup_status=$?
+fi
+unset envup_output
+if [ "$envup_status" -eq 0 ]; then
+    unset envup_status
+else
+    unset envup_status
+    false
+fi
+"#;
+
+const POWERSHELL: &str = r#"function envup {
+    if ($args.Count -gt 0 -and $args[0] -in @('set', 'unset', 'sync')) {
+        $envupOutput = & (Get-Command envup -CommandType Application).Source __shell powershell @args
+        $envupStatus = $LASTEXITCODE
+        if ($envupStatus -eq 0 -and $null -ne $envupOutput) {
+            try {
+                Invoke-Expression ($envupOutput | Out-String)
+                if (-not $?) {
+                    $envupStatus = 1
+                }
+            } catch {
+                $envupStatus = 1
+            }
+        }
+        $global:LASTEXITCODE = $envupStatus
+    } else {
+        & (Get-Command envup -CommandType Application).Source @args
+    }
+}
+$envupOutput = & (Get-Command envup -CommandType Application).Source __shell powershell
+$envupStatus = $LASTEXITCODE
+if ($envupStatus -eq 0 -and $null -ne $envupOutput) {
+    try {
+        Invoke-Expression ($envupOutput | Out-String)
+        if (-not $?) {
+            $envupStatus = 1
+        }
+    } catch {
+        $envupStatus = 1
+    }
+}
+$global:LASTEXITCODE = $envupStatus
+Remove-Variable envupOutput, envupStatus -ErrorAction SilentlyContinue
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> ShellSnapshot {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "a'b $HOME `x` $(x)\n世界".to_owned());
+        let previous = BTreeSet::from(["OLD".to_owned()]);
+        ShellSnapshot::new(&config, &previous)
+    }
+
+    #[test]
+    fn posix_payload_quotes_command_substitution_as_data() {
+        let output = render(ShellKind::Bash, &snapshot());
+        assert!(output.contains("'\"'\"'"));
+        assert!(output.contains("$(x)"));
+        assert!(output.ends_with("unset OLD;\n"));
+    }
+
+    #[test]
+    fn fish_payload_escapes_quotes_and_backslashes() {
+        let output = render(ShellKind::Fish, &snapshot());
+        assert!(output.contains("set -gx EDITOR 'a\\'b $HOME"));
+        assert!(output.contains("set -e OLD;"));
+    }
+
+    #[test]
+    fn powershell_payload_doubles_single_quotes() {
+        let output = render(ShellKind::Powershell, &snapshot());
+        assert!(output.contains("'a''b $HOME `x` $(x)"));
+        assert!(output.contains("'OLD',$null,'Process'"));
+    }
+
+    #[test]
+    fn all_supported_shells_have_integration() {
+        for shell in [
+            ShellKind::Fish,
+            ShellKind::Bash,
+            ShellKind::Zsh,
+            ShellKind::Powershell,
+        ] {
+            assert!(integration(shell).contains("__shell"));
+        }
+    }
+}
