@@ -1,0 +1,306 @@
+# envup 实施计划
+
+更新时间：2026-12-24
+
+当前状态：仓库、Lore 与 Rust 工程骨架初始化；尚未实现功能。
+
+## 1. 项目定位
+
+envup 是一个本地、跨平台的用户环境变量同步工具。它用一份持久配置管理目标状态，并将变更同步到当前 shell 和操作系统用户会话。
+
+一句话定位：
+
+> Keep your environment in sync, across shells and operating systems.
+
+### 核心目标
+
+- 一份配置作为唯一权威来源，shell 和系统会话是可重新生成的同步目标。
+- 日常操作保持简单：`set`、`unset`、`list`、`sync`。
+- 支持 Fish、Bash、Zsh 和 PowerShell。
+- 支持 macOS launchd、Linux systemd 用户管理器、Windows 当前用户环境。
+- 删除与设置具有完整对称语义，能够清理 envup 遗留的旧值。
+- 原子写入、并发保护、敏感值脱敏、明确的部分失败报告。
+- 所有平台行为均可测试，自动化测试不修改开发者真实环境。
+
+### 非目标
+
+- 不修改任意已经运行的普通进程；普通进程只能继承启动时的环境。
+- 不管理系统级环境、其他用户环境或需要管理员权限的配置。
+- 不做项目目录级环境切换；这类需求交给 mise、direnv 等工具。
+- 不做云端同步、密钥托管或加密 secrets 服务。
+- 不提供 PATH 拼接、去重等特殊操作；PATH 仅作为普通变量处理。
+- 不自动改写 shell 启动文件；`init` 只输出集成代码，由用户明确安装。
+
+## 2. 命令设计
+
+| 命令 | 行为 |
+| --- | --- |
+| `envup set KEY VALUE` | 写入持久配置并同步系统会话；通过 shell 集成更新当前 shell |
+| `envup set KEY --stdin` | 从标准输入读取单个值，避免敏感值出现在命令参数中 |
+| `envup unset KEY` | 从配置、当前 shell 和系统会话删除；操作幂等，无需 `--force` |
+| `envup list` | 列出受管变量及配置、当前进程环境、系统会话之间的一致性 |
+| `envup list --issues` | 只显示缺失、漂移、集成异常和上次未完成的操作 |
+| `envup sync` | 以配置为目标状态重放同步，安装或修复平台集成，并清理已知的陈旧变量 |
+| `envup init SHELL` | 输出 Fish、Bash、Zsh 或 PowerShell 的 shell 集成代码，不写文件 |
+| `envup import-fish PATH` | 从旧 Fish 环境文件导入持久配置；不执行或 source 原文件 |
+
+首版只保留上述命令和必要的全局 `--help`、`--version`。交互式 TUI、远程同步、profile 切换和插件系统不在首版范围内。
+
+### 命令语义
+
+- 变量名统一校验为 `[A-Za-z_][A-Za-z0-9_]*`，避免 shell、`=` 和平台 API 的注入或兼容问题。
+- 空字符串是合法值，与未设置严格区分；NUL 不可作为名称或值的内容。
+- `set --stdin` 与位置参数 `VALUE` 互斥；标准输入只移除末尾一个换行，其他内容按原值处理。
+- `unset` 可以清除配置已经不存在、但状态记录或系统会话中仍存在的变量。
+- 直接调用二进制无法修改父 shell。没有 shell 包装时，其余目标仍执行，并明确提示当前 shell 未更新。
+- `list` 的默认输出只展示脱敏后的目标值和各目标状态，不批量打印系统环境中的其他变量。
+
+## 3. 状态模型与文件布局
+
+### 权威配置
+
+Unix（包括 macOS）：
+
+```text
+$XDG_CONFIG_HOME/envup/config.toml
+```
+
+未设置有效 XDG 路径时使用：
+
+```text
+~/.config/envup/config.toml
+```
+
+Windows：
+
+```text
+%APPDATA%\envup\config.toml
+```
+
+配置格式采用带版本号的 TOML：
+
+```toml
+version = 1
+
+[variables]
+EDITOR = "nvim"
+API_TOKEN = "replace-with-a-real-value"
+
+[sensitive]
+API_TOKEN = true
+```
+
+- `variables` 是目标环境变量的唯一权威来源。
+- `sensitive` 是显示策略，不是另一份变量存储；显式设置优先于名称和值启发式判断。
+- 配置必须原子替换，临时文件与目标文件位于同一文件系统。
+- Unix 配置目录默认权限为 `0700`，配置与状态文件为 `0600`；Windows 使用当前用户配置文件目录的 ACL。
+- 写入时保留已有文件权限，崩溃后不得留下半份配置。
+
+### 运行状态
+
+同目录下的 `state.toml` 只记录 envup 已管理或尚待清理的键，以及必要的待恢复信息，不保存变量值。
+
+状态文件不是第二份权威配置：
+
+- 当前配置与上次已管理键的并集决定 `sync` 需要检查的范围。
+- 新变量即使写入后崩溃，也会因存在于配置中而在下次同步。
+- 已删除变量只有在所有必要目标确认清除后，才从状态中移除。
+- 不扫描或删除不属于上述并集的用户变量。
+
+### 派生文件
+
+- macOS：`~/Library/LaunchAgents/com.zhimingcool.envup.plist`。
+- Linux：`~/.config/environment.d/60-envup.conf`。
+- Windows：`HKCU\Environment` 中的受管值。
+
+这些文件和平台会话值全部由 envup 生成或更新，可依据配置重建，不能成为独立配置入口。
+
+## 4. 同步与失败恢复
+
+一次变更按以下顺序执行：
+
+1. 校验名称、值、命令参数和配置版本。
+2. 获取用户级锁，串行化配置和状态变更。
+3. 读取配置与状态，预检当前平台后端是否可用。
+4. 原子写入权威配置。
+5. 更新操作系统用户会话和必要的派生集成文件。
+6. 所有必要目标成功后更新运行状态。
+7. shell 包装函数仅在核心命令整体成功时应用返回的当前 shell 变更。
+
+环境写入不是分布式事务，不承诺跨目标自动回滚：
+
+- 任一目标失败，命令返回非零，并按目标列出成功、失败和未执行项。
+- 已经成功的目标保留，不通过可能再次失败的反向操作制造更多漂移。
+- 部分失败时保留恢复所需状态，提示用户运行 `envup sync`。
+- 人类可读信息写标准输出，诊断写标准错误；供 shell 求值的隐藏协议与人类输出严格分离。
+- 错误信息不得回显敏感值，外部命令错误需脱敏后保留退出状态和目标信息。
+
+`sync` 必须可重复执行，重复执行不得重复安装 LaunchAgent、扩大文件、追加重复配置或改变已一致变量的值。
+
+## 5. Shell 集成
+
+支持：
+
+```bash
+envup init fish
+envup init bash
+envup init zsh
+envup init powershell
+```
+
+`init` 输出静态包装函数。用户自行将对应命令放入 shell 启动配置。
+
+包装函数负责：
+
+- 调用真实二进制并保留退出状态。
+- 在启动时从权威配置加载变量。
+- 在 `set`、`unset`、`sync` 成功后更新父 shell。
+- 对 Fish、Bash、Zsh 和 PowerShell 分别使用严格的参数引用与值编码。
+- 将命令替换、引号、反引号、美元符号、空格、换行和 Unicode 视为数据，而非脚本。
+
+不能通过拼接未经转义的值构造 `eval`、`source` 或 `Invoke-Expression` 输入。隐藏 shell 协议只接受预定义操作和经过验证的数据。
+
+## 6. 平台后端
+
+### macOS
+
+- 即时读取：`launchctl getenv`。
+- 即时设置与删除：`launchctl setenv`、`launchctl unsetenv`。
+- 登录恢复：单个 LaunchAgent 调用 envup 的内部恢复入口。
+- 安装与更新：校验已有服务归属，使用当前 launchd bootstrap/bootout 语义，避免重复加载。
+- 外部命令设置超时，标准输出和标准错误按敏感信息规则处理。
+
+### Linux
+
+- 即时读取：`systemctl --user show-environment`。
+- 即时设置与删除：`systemctl --user set-environment`、`systemctl --user unset-environment`。
+- 登录恢复：生成单一 `environment.d` 文件。
+- 无可用 systemd 用户管理器时明确报告该目标不可用，不静默退回只写 shell 配置。
+- 兼容性与换行、转义行为以目标发行版的真实 systemd 版本验证。
+
+### Windows
+
+- 直接通过 Win32 注册表 API 读写 `HKCU\Environment`，不使用 `setx`。
+- 设置后使用 `SendMessageTimeoutW` 广播 `WM_SETTINGCHANGE`，不得无限等待。
+- 默认写入 `REG_SZ`，值按字面处理，不隐式展开 `%VAR%`。
+- 使用 PowerShell 包装函数更新当前 shell。
+- Windows 名称比较遵循平台的大小写不敏感语义，并拒绝配置内会造成冲突的键。
+- 广播只通知愿意刷新环境的应用，不承诺已运行进程立即更新。
+
+## 7. 敏感信息与日志
+
+- 默认根据变量名中的 `KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`PASS`、`SESSION` 等信号及常见令牌格式脱敏。
+- `[sensitive]` 可显式覆盖启发式结果。
+- `list`、错误、诊断和同步摘要不显示完整敏感值，不通过长度或前后缀泄露额外信息。
+- 非敏感值也限制显示宽度，控制字符安全转义。
+- 不记录 shell 载荷中的真实敏感值，不把真实用户配置用于测试快照。
+- `set --stdin` 是敏感值的推荐输入方式；普通参数方式仍需在文档中提示 shell 历史和进程列表风险。
+
+## 8. 建议代码结构
+
+```text
+src/
+  main.rs                 入口与顶层错误输出
+  cli.rs                  clap 命令定义
+  app.rs                  set/unset/list/sync 用例编排
+  config.rs               配置、状态、校验和原子持久化
+  redact.rs               敏感信息判断与显示
+  shell/
+    mod.rs                shell 集成统一接口
+    fish.rs
+    bash.rs
+    zsh.rs
+    powershell.rs
+  platform/
+    mod.rs                平台后端接口与结果模型
+    macos.rs
+    linux.rs
+    windows.rs
+  migrate.rs              受限 Fish 配置导入
+tests/
+  cli.rs
+  sync.rs
+  recovery.rs
+```
+
+按实际实现规模合并小模块，不为保持目录形状制造空抽象。平台后端和 shell 编码依赖窄接口，核心用例通过伪后端测试。
+
+## 9. Fish 配置迁移
+
+`import-fish` 仅支持旧工具生成的 `set -gx KEY VALUE` 形式：
+
+- 不 source 文件，不执行命令替换，不运行其中的 Fish 代码。
+- 严格解析支持的转义格式；无法识别的行给出行号并拒绝静默忽略。
+- 保留原文件不变，导入过程使用同一原子配置写入和锁。
+- 首阶段只合并权威配置，由用户检查后运行 `envup sync`。
+- 重复导入必须幂等，同名键的冲突策略必须在写入前明确展示。
+
+## 10. 实施阶段与验收
+
+### M1：核心模型与持久化
+
+- 配置和状态 schema、名称与值校验、脱敏。
+- 原子替换、权限、锁、版本兼容与错误模型。
+- 单元测试覆盖空值、Unicode、多行值、重复键、损坏 TOML 和未知版本。
+
+### M2：用例与伪后端
+
+- `set`、`unset`、`list`、`sync` 编排。
+- 伪系统后端覆盖成功、缺失、漂移、部分失败、重试和崩溃恢复点。
+- 并发 `set`/`unset` 不得丢更新，重复 `sync` 必须幂等。
+
+### M3：macOS 与 Fish 垂直闭环
+
+- Fish 启动、`set`、`unset`、`sync` 和隐藏 shell 协议。
+- launchd 即时操作、LaunchAgent 安装和登录恢复。
+- 真实入口验证配置、当前 Fish、新 Fish、launchd 和 GUI 新进程可见性。
+
+### M4：Linux、Bash 与 Zsh
+
+- systemd 用户管理器与 `environment.d` 同步。
+- Bash、Zsh 包装函数和 shell 注入回归测试。
+- 在支持的发行版验证即时状态、重新登录和 systemd 不可用时的失败路径。
+
+### M5：Windows 与 PowerShell
+
+- 注册表 API、系统广播和 PowerShell 包装函数。
+- 验证长值、Unicode、空值、大小写冲突、删除和重新登录。
+- 确认不使用 `setx`，并检查通知超时和部分应用不刷新环境的行为。
+
+### M6：迁移、文档与发布准备
+
+- `import-fish`、安装文档、故障恢复文档和示例。
+- 三平台格式化、lint、测试和 release 构建。
+- 复核 crates.io 名称、发布元数据与许可后再决定是否发布；发布需单独授权。
+
+## 11. 测试与完成标准
+
+自动化测试必须覆盖：
+
+- 配置往返、原子写入失败、权限保留和并发互斥。
+- 设置、更新、幂等删除、手工配置删除后的陈旧值清理。
+- 外部修改配置、当前环境或系统会话后的漂移检测。
+- 每个目标独立失败以及失败后 `sync` 恢复。
+- 各 shell 的引号、空白、Unicode、多行和命令替换注入样本。
+- 敏感值不会出现在输出、错误和日志中。
+- 测试使用临时 HOME/XDG/APPDATA、伪后端和伪外部命令，不触碰真实用户会话。
+
+发布前必须从真实使用入口完成三平台验收：安装 shell 集成、设置、更新、删除、漂移修复、重新登录和新进程继承。仅单元测试、编译成功或单个平台通过不能视为跨平台目标完成。
+
+日常检查命令：
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo build --release
+```
+
+## 12. 工具链与依赖策略
+
+- `rust-toolchain.toml` 使用 `stable` 通道；初始化版本为 Rust `1.100.1`，即初始化时 rustup 提供的最新 stable，`rust-version` 记录该最低版本。
+- 使用 Rust 2024 edition，提交 `Cargo.lock` 以保证应用依赖可复现。
+- 优先使用标准库，避免为简单逻辑引入运行时或异步框架。
+- 预期候选包括 clap、serde、toml、thiserror、tempfile、directories 和 Windows 平台的 windows-sys；只有实际实现需要时才引入。
+- 每个依赖在引入时通过 `cargo add` 获取当时最新稳定兼容版本，不使用 `*` 或未经核实的版本号。
+- 升级 Rust 或依赖属于独立变更，需要重新运行受影响测试，不在功能改动中夹带批量升级。
