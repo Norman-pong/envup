@@ -65,11 +65,18 @@ pub fn render(shell: ShellKind, snapshot: &ShellSnapshot) -> String {
                 output.push_str("';\n");
             }
             ShellKind::Powershell => {
-                output.push_str("[Zhimingcool.Envup.NativeMethods]::Set('");
-                output.push_str(key);
-                output.push_str("','");
-                output.push_str(&powershell_quote(value));
-                output.push_str("');\n");
+                output.push_str("[Zhimingcool.Envup.NativeMethods]::");
+                if value.is_empty() {
+                    output.push_str("SetEmpty('");
+                    output.push_str(key);
+                    output.push_str("');\n");
+                } else {
+                    output.push_str("Set('");
+                    output.push_str(key);
+                    output.push_str("','");
+                    output.push_str(&powershell_quote(value));
+                    output.push_str("');\n");
+                }
             }
         }
     }
@@ -86,9 +93,9 @@ pub fn render(shell: ShellKind, snapshot: &ShellSnapshot) -> String {
                 output.push_str(";\n");
             }
             ShellKind::Powershell => {
-                output.push_str("[Zhimingcool.Envup.NativeMethods]::Set('");
+                output.push_str("[Zhimingcool.Envup.NativeMethods]::Remove('");
                 output.push_str(key);
-                output.push_str("',$null);\n");
+                output.push_str("');\n");
             }
         }
     }
@@ -204,6 +211,18 @@ namespace Zhimingcool.Envup {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SetEnvironmentVariableW(string name, string value);
         public static void Set(string name, string value) {
+            if (value == null) {
+                throw new ArgumentNullException("value");
+            }
+            SetCore(name, value);
+        }
+        public static void SetEmpty(string name) {
+            SetCore(name, String.Empty);
+        }
+        public static void Remove(string name) {
+            SetCore(name, null);
+        }
+        private static void SetCore(string name, string value) {
             if (Environment.OSVersion.Platform == PlatformID.Win32NT) {
                 if (!SetEnvironmentVariableW(name, value)) {
                     throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -296,10 +315,13 @@ mod tests {
 
     #[test]
     fn powershell_payload_doubles_single_quotes() {
-        let output = render(ShellKind::Powershell, &snapshot());
+        let mut snapshot = snapshot();
+        snapshot.values.insert("EMPTY".to_owned(), String::new());
+        let output = render(ShellKind::Powershell, &snapshot);
         assert!(output.contains("[Zhimingcool.Envup.NativeMethods]::Set('EDITOR'"));
+        assert!(output.contains("[Zhimingcool.Envup.NativeMethods]::SetEmpty('EMPTY')"));
         assert!(output.contains("'a''b $HOME `x` $(x)"));
-        assert!(output.contains("'OLD',$null)"));
+        assert!(output.contains("[Zhimingcool.Envup.NativeMethods]::Remove('OLD')"));
     }
 
     #[test]
