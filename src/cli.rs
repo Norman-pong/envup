@@ -44,7 +44,18 @@ pub enum Command {
         #[arg(long)]
         issues: bool,
     },
+    #[command(about = "Install shell integration and synchronize platform integration")]
+    Setup {
+        #[arg(long, value_enum)]
+        shell: Option<ShellKind>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     Sync,
+    #[command(
+        hide = true,
+        about = "Print shell integration code without changing files (advanced)"
+    )]
     Init {
         #[arg(value_enum)]
         shell: ShellKind,

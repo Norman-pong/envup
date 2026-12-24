@@ -28,9 +28,39 @@ cargo install --path .
 
 Rust `1.100.1` or a newer stable release is required.
 
-## Shell setup
+## Setup
 
-Run the appropriate line to enable envup in the current shell. Add the same line to the shell's startup configuration to enable it for future shells.
+After installing envup, run:
+
+```sh
+envup setup
+```
+
+The setup command detects your shell from `$SHELL`, installs the shell integration, and performs the first platform synchronization. On Windows without `$SHELL`, it defaults to PowerShell. To select a shell explicitly:
+
+```sh
+envup setup --shell fish
+envup setup --shell bash
+envup setup --shell zsh
+envup setup --shell powershell
+```
+
+Use `envup setup --dry-run` to inspect the selected startup file and platform action without creating or modifying anything.
+
+| Shell | Startup integration |
+| --- | --- |
+| Fish | `$XDG_CONFIG_HOME/fish/conf.d/envup.fish`, or `~/.config/fish/conf.d/envup.fish` |
+| Bash | `~/.bashrc` and the available login startup file: `.bash_profile`, `.bash_login`, or `.profile` |
+| Zsh | `$ZDOTDIR/.zshrc`, or `~/.zshrc` |
+| PowerShell | The current-user PowerShell profile |
+
+Setup preserves existing startup contents, does not duplicate an existing integration, and uses atomic file replacement. Existing symbolic links are preserved. Unrecognized Fish integration files or damaged envup marker blocks are left unchanged and reported as errors.
+
+Restart your terminal after setup. A child process cannot update the environment of an already-running parent shell. Setup checks whether the current executable directory is present in `PATH` and prints a warning if it needs to be added.
+
+### Advanced shell initialization
+
+`envup init SHELL` remains available for custom startup layouts, temporary shells, and users who prefer to manage startup files themselves. It only prints integration code and does not modify files. It is hidden from the main command help because it is not part of the normal installation flow.
 
 Fish:
 
@@ -61,6 +91,7 @@ The integration delegates changes to the binary, checks its exit status, safely 
 ## Commands
 
 ```bash
+envup setup
 envup set EDITOR nvim
 envup set EMPTY ""
 envup unset EDITOR
@@ -75,11 +106,12 @@ For secrets, pass the value through standard input instead of putting it in shel
 printf '%s' "$NEW_TOKEN" | envup set API_TOKEN --stdin
 ```
 
+- `setup` installs shell integration and performs the initial platform synchronization; `--dry-run` only previews the changes.
 - `set` writes the desired value and applies it to the current platform session.
 - `unset` is idempotent and removes the variable from the config, shell, and platform session.
 - `list` compares the desired config with the inherited shell environment and platform session. Sensitive values are masked.
-- `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations.
-- `init SHELL` prints shell integration without modifying startup files.
+- `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations. Use it after editing `config.toml` or when `list --issues` reports drift.
+- `init SHELL` is an advanced command that prints shell integration without modifying startup files.
 - `import-fish PATH` imports supported `set -gx KEY VALUE` assignments without sourcing or executing the Fish file.
 
 A failed operation returns a nonzero status, reports incomplete targets, and preserves recovery information. Inspect the result with `envup list --issues` and recover with `envup sync`.
@@ -117,7 +149,7 @@ The importer accepts blank lines, comments, and the `set -gx KEY VALUE` form gen
 
 ### macOS
 
-`envup sync` creates or updates `~/Library/LaunchAgents/com.zhimingcool.envup.plist`. The one-shot agent restores launchd variables at login. Existing applications may need to be restarted to inherit changed values.
+`envup setup` or `envup sync` creates or updates `~/Library/LaunchAgents/com.zhimingcool.envup.plist`. The one-shot agent restores launchd variables at login. Existing applications may need to be restarted to inherit changed values.
 
 ### Linux
 
@@ -138,7 +170,7 @@ cargo test --all-targets
 cargo build --release
 ```
 
-Unit and integration tests use temporary config directories and fake platform backends. They do not modify real launchd, systemd, Windows registry, or shell startup state. Version 0.1.1 has also been checked through real Windows, Linux, and macOS user-session and new-process entry points. Full logout/login cycles have not been separately exercised.
+Unit and integration tests use temporary config and home directories, child shell processes, and fake platform backends. They do not modify real launchd, systemd, Windows registry, or shell startup state. Version 0.1.1 has also been checked through real Windows, Linux, and macOS user-session and new-process entry points. Full logout/login cycles have not been separately exercised.
 
 `ENVUP_CONFIG_DIR` can point to an isolated config directory for local testing. It does not sandbox native `set`, `unset`, or `sync` platform operations.
 

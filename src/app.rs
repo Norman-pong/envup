@@ -6,6 +6,7 @@ use crate::config::{Config, State, Store, read_prefix, validate_key, validate_va
 use crate::error::{Error, Result};
 use crate::platform::Platform;
 use crate::redact::display_value;
+use crate::setup::{self, Context};
 use crate::shell::{self, ShellSnapshot};
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,7 @@ pub fn execute(
         }
         Command::Unset { key } => unset(&key, store, platform, shell_assisted),
         Command::List { issues } => list(store, platform, issues).map(Outcome::plain),
+        Command::Setup { shell, dry_run } => setup(store, platform, shell, dry_run),
         Command::Sync => sync(store, platform, shell_assisted, true),
         Command::Init { shell: kind } => Ok(Outcome::plain(shell::integration(kind).to_owned())),
         Command::ImportFish { path } => {
@@ -60,6 +62,60 @@ pub fn execute(
 
 pub fn restore(store: &Store, platform: &dyn Platform) -> Result<()> {
     sync(store, platform, true, false).map(|_| ())
+}
+
+fn setup(
+    store: &Store,
+    platform: &dyn Platform,
+    requested_shell: Option<shell::ShellKind>,
+    dry_run: bool,
+) -> Result<Outcome> {
+    let context = Context::discover()?;
+    setup_with_context(&context, store, platform, requested_shell, dry_run)
+}
+
+fn setup_with_context(
+    context: &Context,
+    store: &Store,
+    platform: &dyn Platform,
+    requested_shell: Option<shell::ShellKind>,
+    dry_run: bool,
+) -> Result<Outcome> {
+    let kind = context.shell_kind(requested_shell)?;
+    let executable = executable()?;
+    if dry_run {
+        let installation = setup::install_shell(context, kind, true)?;
+        return Ok(Outcome::plain(format!(
+            "Dry run: no changes made.\n{}Would synchronize config and {} integration.\n",
+            installation.preview(),
+            platform.name()
+        )));
+    }
+
+    let _lock = store.lock()?;
+    let installation = setup::install_shell(context, kind, false)?;
+    let integration = installation.summary();
+    let outcome = match sync_locked(store, platform, false, true) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Err(Error::Message(format!(
+                "setup is incomplete:\n  succeeded:\n    - {integration}\n  failed:\n    - {error}\nRun `envup sync` to finish platform setup, then restart your terminal."
+            )));
+        }
+    };
+    let mut message = installation.completed();
+    message.push_str(&outcome.message);
+    if !setup::executable_is_on_path(context, &executable) {
+        let directory = executable
+            .parent()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| executable.display().to_string());
+        message.push_str(&format!(
+            "Warning: envup is not available through PATH. Add {directory} to PATH before restarting your terminal.\n"
+        ));
+    }
+    message.push_str("Restart your terminal to activate envup.\n");
+    Ok(Outcome::plain(message))
 }
 
 fn set(
@@ -197,8 +253,17 @@ fn sync(
     shell_assisted: bool,
     install: bool,
 ) -> Result<Outcome> {
-    let executable = executable()?;
     let _lock = store.lock()?;
+    sync_locked(store, platform, shell_assisted, install)
+}
+
+fn sync_locked(
+    store: &Store,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+    install: bool,
+) -> Result<Outcome> {
+    let executable = executable()?;
     let config = store.load_config()?;
     let mut state = store.load_state()?;
     platform.preflight(store.paths())?;
@@ -432,6 +497,11 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
     }
     if let Some(issue) = &integration_issue {
         output.push_str(&format!("Integration: {issue}\n"));
+        if store.paths().state_file().is_file() {
+            output.push_str("Run `envup sync` to repair platform integration.\n");
+        } else {
+            output.push_str("Run `envup setup` to complete installation.\n");
+        }
     }
     if issues_only && rows.is_empty() && !state.dirty && integration_issue.is_none() {
         output.push_str("No synchronization issues.\n");
@@ -762,6 +832,117 @@ mod tests {
         }
         assert_eq!(store.load_config().unwrap().variables.len(), 8);
         assert_eq!(platform.values.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn setup_installs_shell_applies_existing_config_and_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let context = Context::at(&home);
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        store.save_config(&config).unwrap();
+
+        let outcome = setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap();
+        assert!(outcome.message.contains("fish integration"));
+        assert!(outcome.message.contains("Restart your terminal"));
+        assert_eq!(platform.values.lock().unwrap()["EDITOR"], "nvim");
+        let integration = home.join(".config/fish/conf.d/envup.fish");
+        let contents = std::fs::read_to_string(&integration).unwrap();
+        let state = std::fs::read_to_string(store.paths().state_file()).unwrap();
+
+        let outcome = setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap();
+        assert!(outcome.message.contains("already installed"));
+        assert_eq!(std::fs::read_to_string(integration).unwrap(), contents);
+        assert_eq!(
+            std::fs::read_to_string(store.paths().state_file()).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn setup_dry_run_creates_no_files_or_platform_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let context = Context::at(&home);
+
+        let outcome = setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            true,
+        )
+        .unwrap();
+        assert!(outcome.message.contains("no changes made"));
+        assert!(!home.exists());
+        assert!(!store.paths().root().exists());
+        assert_eq!(*platform.installs.lock().unwrap(), 0);
+        assert!(platform.values.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn setup_reports_shell_success_when_platform_installation_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        platform.fail("install");
+        let context = Context::at(&home);
+
+        let error = setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("setup is incomplete"));
+        assert!(error.contains("fish integration"));
+        assert!(error.contains("injected install failure"));
+        assert!(error.contains("envup sync"));
+        assert!(home.join(".config/fish/conf.d/envup.fish").is_file());
+        assert!(store.load_state().unwrap().dirty);
+
+        platform.failures.lock().unwrap().clear();
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        assert!(!store.load_state().unwrap().dirty);
+    }
+
+    #[test]
+    fn integration_guidance_distinguishes_setup_from_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        *platform.integration_issue.lock().unwrap() = Some("test integration missing".to_owned());
+
+        let outcome = execute(Command::List { issues: true }, &store, &platform, false).unwrap();
+        assert!(outcome.message.contains("envup setup"));
+        store.save_state(&State::default()).unwrap();
+        let outcome = execute(Command::List { issues: true }, &store, &platform, false).unwrap();
+        assert!(outcome.message.contains("envup sync"));
     }
 
     #[test]

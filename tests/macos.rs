@@ -2,7 +2,8 @@
 mod macos {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command as ProcessCommand;
 
     use assert_cmd::Command;
     use predicates::prelude::*;
@@ -36,7 +37,11 @@ mod macos {
             permissions.set_mode(0o755);
             fs::set_permissions(&launchctl, permissions).unwrap();
             let path = format!(
-                "{}:{}",
+                "{}:{}:{}",
+                Path::new(env!("CARGO_BIN_EXE_envup"))
+                    .parent()
+                    .unwrap()
+                    .display(),
                 bin.display(),
                 std::env::var("PATH").unwrap_or_default()
             );
@@ -99,6 +104,57 @@ mod macos {
         let log = fs::read_to_string(&fixture.log).unwrap();
         assert_eq!(log.matches("bootout").count(), 1);
         assert_eq!(log.matches("bootstrap").count(), 2);
+    }
+
+    #[test]
+    fn setup_installs_fish_and_platform_integration_without_duplicate_writes() {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .args(["setup", "--shell", "fish"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("fish integration"))
+            .stdout(predicate::str::contains("Restart your terminal"));
+
+        let integration = fixture.home.join(".config/fish/conf.d/envup.fish");
+        let contents = fs::read_to_string(&integration).unwrap();
+        assert!(contents.contains("envup init fish | source"));
+        assert!(fixture.plist().is_file());
+        assert!(fixture.config.join("state.toml").is_file());
+
+        fixture
+            .command()
+            .args(["setup", "--shell", "fish"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("already installed"));
+        assert_eq!(fs::read_to_string(integration).unwrap(), contents);
+        let log = fs::read_to_string(&fixture.log).unwrap();
+        assert_eq!(log.matches("bootstrap").count(), 1);
+    }
+
+    #[test]
+    fn bash_setup_loads_in_a_clean_login_shell() {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .args(["setup", "--shell", "bash"])
+            .assert()
+            .success();
+        assert!(fixture.home.join(".bashrc").is_file());
+        assert!(fixture.home.join(".bash_profile").is_file());
+
+        let output = ProcessCommand::new("/bin/bash")
+            .args(["-l", "-c", "type -t envup"])
+            .env_clear()
+            .env("HOME", &fixture.home)
+            .env("PATH", &fixture.path)
+            .env("ENVUP_CONFIG_DIR", &fixture.config)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "function");
     }
 
     #[test]

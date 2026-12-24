@@ -2,7 +2,7 @@
 
 更新时间：2026-12-24
 
-当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；自动化验收、Windows/Linux/macOS 真实即时会话与新进程验收通过，crates.io 0.1.1 已发布。真实注销重登验收尚未单独执行。
+当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；自动化验收、Windows/Linux/macOS 真实即时会话与新进程验收通过，crates.io 0.1.1 已发布。0.2.0 的 `setup` 简化安装流程已实现，并通过自动化、三平台 Clippy 与 macOS 隔离端到端验收，尚未发布；Windows/Linux 的 `setup` 真实入口验收待执行。真实注销重登验收尚未单独执行。
 
 ## 1. 项目定位
 
@@ -15,7 +15,7 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 ### 核心目标
 
 - 一份配置作为唯一权威来源，shell 和系统会话是可重新生成的同步目标。
-- 日常操作保持简单：`set`、`unset`、`list`、`sync`。
+- 日常操作保持简单：首次运行 `setup`，之后使用 `set`、`unset`、`list`；`sync` 用于手动修改与故障恢复。
 - 支持 Fish、Bash、Zsh 和 PowerShell。
 - 支持 macOS launchd、Linux systemd 用户管理器、Windows 当前用户环境。
 - 删除与设置具有完整对称语义，能够清理 envup 遗留的旧值。
@@ -29,7 +29,7 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 - 不做项目目录级环境切换；这类需求交给 mise、direnv 等工具。
 - 不做云端同步、密钥托管或加密 secrets 服务。
 - 不提供 PATH 拼接、去重等特殊操作；PATH 仅作为普通变量处理。
-- 不自动改写 shell 启动文件；`init` 只输出集成代码，由用户明确安装。
+- 未经用户运行 `setup`、显式求值 `init` 或自行编辑配置，不修改 shell 启动文件。
 
 ## 2. 命令设计
 
@@ -40,8 +40,11 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 | `envup unset KEY` | 从配置、当前 shell 和系统会话删除；操作幂等，无需 `--force` |
 | `envup list` | 列出受管变量及配置、当前进程环境、系统会话之间的一致性 |
 | `envup list --issues` | 只显示缺失、漂移、集成异常和上次未完成的操作 |
+| `envup setup` | 检测 shell，安装启动集成并执行首次平台同步；重复执行幂等 |
+| `envup setup --shell SHELL` | 显式选择 Fish、Bash、Zsh 或 PowerShell，覆盖 `$SHELL` 检测 |
+| `envup setup --dry-run` | 展示启动文件和平台操作，不创建目录、锁文件或任何集成 |
 | `envup sync` | 以配置为目标状态重放同步，安装或修复平台集成，并清理已知的陈旧变量 |
-| `envup init SHELL` | 输出 Fish、Bash、Zsh 或 PowerShell 的 shell 集成代码，不写文件 |
+| `envup init SHELL` | 高级入口：输出 shell 集成代码，不写文件；从主命令帮助隐藏 |
 | `envup import-fish PATH` | 从旧 Fish 环境文件导入持久配置；不执行或 source 原文件 |
 
 首版只保留上述命令和必要的全局 `--help`、`--version`。交互式 TUI、远程同步、profile 切换和插件系统不在首版范围内。
@@ -139,7 +142,24 @@ API_TOKEN = true
 
 ## 5. Shell 集成
 
-支持：
+普通安装使用：
+
+```bash
+envup setup
+```
+
+`setup` 默认从 `$SHELL` 检测 shell，可通过 `--shell` 显式覆盖；Windows 未提供 `$SHELL` 时默认使用 PowerShell。启动文件位置：
+
+- Fish：`$XDG_CONFIG_HOME/fish/conf.d/envup.fish`，未设置有效 XDG 路径时使用 `~/.config/fish/conf.d/envup.fish`。
+- Bash：`~/.bashrc` 和一个登录启动文件；优先复用已有 `.bash_profile`、`.bash_login` 或 `.profile`，均不存在时创建 `.bash_profile`。
+- Zsh：`$ZDOTDIR/.zshrc`，未设置时使用 `~/.zshrc`。
+- PowerShell：当前用户、当前 PowerShell 版本的 profile。
+
+Fish 使用独立文件；Bash 同时安装交互与登录入口；其他 shell 向已有启动文件追加带唯一标记的集成块。已有内容必须保留，重复执行不得追加第二份，符号链接本身不得被原子替换破坏。无法识别的 Fish 文件或不完整、重复的 envup 标记块必须报错并停止写入。`--dry-run` 只展示操作，不得创建配置目录、锁文件或启动文件。
+
+`setup` 写入 shell 集成后，复用带同一把用户锁的 `sync` 核心完成首次平台同步。平台失败时必须报告 shell 已成功而平台未完成，并保留 `sync` 恢复路径。成功后明确提示用户重开终端，不能声称已经修改父 shell。
+
+高级或自定义安装仍可显式求值：
 
 ```bash
 envup init fish
@@ -148,7 +168,7 @@ envup init zsh
 envup init powershell
 ```
 
-`init` 输出静态包装函数。用户自行将对应命令放入 shell 启动配置。
+`init` 只输出静态包装函数，从主命令帮助隐藏；普通文档以 `setup` 为唯一安装入口。
 
 包装函数负责：
 
@@ -277,6 +297,10 @@ tests/
 
 自动化测试必须覆盖：
 
+- `setup` 的自动/显式 shell 检测、首次安装、重复安装、已有配置保留、符号链接和非法标记块。
+- `setup --dry-run` 不创建配置目录、锁文件、启动文件或平台副作用。
+- shell 安装成功而平台同步失败时，报告部分完成并可通过 `sync` 恢复。
+- 首次安装提示 `setup`，已有安装的集成漂移提示 `sync`。
 - 配置往返、原子写入失败、权限保留和并发互斥。
 - 设置、更新、幂等删除、手工配置删除后的陈旧值清理。
 - 外部修改配置、当前环境或系统会话后的漂移检测。

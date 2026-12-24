@@ -17,6 +17,15 @@ impl ShellKind {
     pub fn parse(value: &str) -> Option<Self> {
         Self::from_str(value, true).ok()
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fish => "fish",
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Powershell => "powershell",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

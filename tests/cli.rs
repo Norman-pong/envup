@@ -20,7 +20,7 @@ fn help_version_and_shell_init_are_available() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("envup 0.1.1"));
+        .stdout(predicate::str::contains("envup 0.2.0"));
 
     for shell in ["fish", "bash", "zsh", "powershell", "pwsh"] {
         envup()
@@ -29,6 +29,31 @@ fn help_version_and_shell_init_are_available() {
             .success()
             .stdout(predicate::str::contains("__shell"));
     }
+}
+
+#[test]
+fn setup_is_the_public_installation_entrypoint() {
+    envup()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("setup"))
+        .stdout(predicate::str::contains("\n  init").not());
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let config = directory.path().join("config");
+    envup()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("ENVUP_CONFIG_DIR", &config)
+        .args(["setup", "--shell", "fish", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dry run: no changes made"))
+        .stdout(predicate::str::contains("Would create fish integration"));
+    assert!(!home.exists());
+    assert!(!config.exists());
 }
 
 #[test]
