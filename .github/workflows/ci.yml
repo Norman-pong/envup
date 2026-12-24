@@ -10,10 +10,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             artifact: envup-macos-aarch64
             binary: target/release/envup
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             artifact: envup-linux-x86_64
             binary: target/release/envup
           - os: windows-latest
