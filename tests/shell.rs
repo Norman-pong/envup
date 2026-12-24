@@ -249,22 +249,29 @@ mod powershell_payload {
             ""
         };
         let script = String::from(
-            r#"$encoded = & $env:ENVUP_TEST_BINARY __shell-base64 powershell
+            r#"Invoke-Expression (& $env:ENVUP_TEST_BINARY init powershell | Out-String)
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($encoded | Out-String)))
-Invoke-Expression $payload
-if (-not $?) { exit 22 }
 $actual = [Environment]::GetEnvironmentVariable('EDITOR', 'Process')
 $empty = [Environment]::GetEnvironmentVariable('EMPTY', 'Process')
 if ($null -eq $actual) { exit 24 }
 "#,
         ) + empty_check
             + "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($actual))\n";
+        let mut paths = vec![std::path::PathBuf::from(
+            std::path::Path::new(env!("CARGO_BIN_EXE_envup"))
+                .parent()
+                .unwrap(),
+        )];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let path = std::env::join_paths(paths).unwrap();
         let output = Command::new(program)
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(script)
             .env("ENVUP_CONFIG_DIR", &config_dir)
             .env("ENVUP_TEST_BINARY", env!("CARGO_BIN_EXE_envup"))
+            .env("PATH", path)
             .env_remove("EDITOR")
             .env_remove("EMPTY")
             .output()
