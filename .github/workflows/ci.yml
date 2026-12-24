@@ -9,10 +9,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - macos-latest
-          - ubuntu-latest
-          - windows-latest
+        include:
+          - os: macos-latest
+            artifact: envup-macos-aarch64
+            binary: target/release/envup
+          - os: ubuntu-latest
+            artifact: envup-linux-x86_64
+            binary: target/release/envup
+          - os: windows-latest
+            artifact: envup-windows-x86_64
+            binary: target/release/envup.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -23,3 +29,9 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}
+          retention-days: 1
+          if-no-files-found: error
