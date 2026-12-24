@@ -24,10 +24,10 @@ pub(crate) struct Context {
 
 impl Context {
     pub fn discover() -> Result<Self> {
-        let base = BaseDirs::new()
+        let home = home_dir()
             .ok_or_else(|| Error::Message("cannot determine the user home directory".to_owned()))?;
         Ok(Self {
-            home: base.home_dir().to_path_buf(),
+            home,
             shell: std::env::var_os("SHELL"),
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
@@ -333,6 +333,19 @@ fn powershell_profile(context: &Context) -> PathBuf {
         .join(".config")
         .join("powershell")
         .join("Microsoft.PowerShell_profile.ps1")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    let home = BaseDirs::new().map(|base| base.home_dir().to_path_buf());
+    #[cfg(windows)]
+    let home = home.or_else(|| {
+        ["USERPROFILE", "HOME"].into_iter().find_map(|name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+    });
+    home
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
