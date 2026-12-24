@@ -29,7 +29,7 @@ mod macos {
             let launchctl = bin.join("launchctl");
             fs::write(
                 &launchctl,
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ENVUP_TEST_LOG\"\nif [ \"$1\" = print ]; then\n    if [ -f \"$ENVUP_TEST_STATE\" ]; then\n        exit 0\n    fi\n    exit 1\nfi\nif [ \"$1\" = bootout ]; then\n    if [ \"$ENVUP_TEST_MODE\" = fail_bootout ]; then\n        exit 1\n    fi\n    rm -f \"$ENVUP_TEST_STATE\"\n    exit 0\nfi\nif [ \"$1\" = bootstrap ]; then\n    : > \"$ENVUP_TEST_STATE\"\nfi\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ENVUP_TEST_LOG\"\nif [ \"$1\" = print ]; then\n    if [ -f \"$ENVUP_TEST_STATE\" ]; then\n        case \"$2\" in\n            */com.zhimingcool.envup)\n                printf 'arguments = {\\n/usr/local/bin/envup\\n__restore\\n}\\n'\n                ;;\n        esac\n        exit 0\n    fi\n    exit 1\nfi\nif [ \"$1\" = bootout ]; then\n    if [ \"$ENVUP_TEST_MODE\" = fail_bootout ]; then\n        exit 1\n    fi\n    rm -f \"$ENVUP_TEST_STATE\"\n    exit 0\nfi\nif [ \"$1\" = bootstrap ]; then\n    : > \"$ENVUP_TEST_STATE\"\nfi\nexit 0\n",
             )
             .unwrap();
             let mut permissions = fs::metadata(&launchctl).unwrap().permissions();
@@ -68,7 +68,7 @@ mod macos {
     }
 
     #[test]
-    fn set_uses_isolated_launchctl_and_detects_missing_agent() {
+    fn set_uses_isolated_launchctl_and_restores_missing_agent() {
         let fixture = Fixture::new();
         fixture
             .command()
@@ -93,6 +93,12 @@ mod macos {
             .assert()
             .success()
             .stdout(predicate::str::contains("LaunchAgent is missing"));
+
+        fixture.command().arg("sync").assert().success();
+        assert!(fixture.plist().is_file());
+        let log = fs::read_to_string(&fixture.log).unwrap();
+        assert_eq!(log.matches("bootout").count(), 1);
+        assert_eq!(log.matches("bootstrap").count(), 2);
     }
 
     #[test]

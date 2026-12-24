@@ -86,9 +86,12 @@ impl Platform for MacOS {
         let status = run_output("launchctl", ["print", &service], "inspect LaunchAgent")?;
         let loaded = status.status.success();
         if existing.is_none() && loaded {
-            return Err(Error::Message(format!(
-                "LaunchAgent {LABEL} is already loaded without a managed plist"
-            )));
+            let output = utf8_stdout(status, "launchctl", "inspect LaunchAgent")?;
+            if !loaded_service_is_managed(&output) {
+                return Err(Error::Message(format!(
+                    "LaunchAgent {LABEL} is already loaded without a managed plist"
+                )));
+            }
         }
 
         let changed = write_derived(&path, expected.as_bytes(), 0o644)?;
@@ -155,6 +158,27 @@ fn plist_is_managed(contents: &str) -> bool {
     contents.contains(&format!("<string>{LABEL}</string>"))
         && contents.contains("<key>ProgramArguments</key>")
         && contents.contains("<string>__restore</string>")
+}
+
+fn loaded_service_is_managed(contents: &str) -> bool {
+    let mut arguments = false;
+    let mut restore = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if !arguments {
+            if line == "arguments = {" {
+                arguments = true;
+            }
+            continue;
+        }
+        if line == "}" {
+            return restore;
+        }
+        if line == "__restore" {
+            restore = true;
+        }
+    }
+    false
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
@@ -250,6 +274,20 @@ mod tests {
             parse_environment_key_presence("environment = {\n\tKEY = \"value\"\n", "OTHER")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn loaded_service_requires_restore_in_program_arguments() {
+        assert!(loaded_service_is_managed(
+            "gui/501/com.zhimingcool.envup = {\n\targuments = {\n\t\t/usr/local/bin/envup\n\t\t__restore\n\t}\n}\n"
+        ));
+        assert!(!loaded_service_is_managed(
+            "gui/501/com.zhimingcool.envup = {\n\targuments = {\n\t\t/bin/other\n\t}\n}\n"
+        ));
+        assert!(!loaded_service_is_managed(
+            "environment = {\n\t\t__restore\n\t}\n"
+        ));
+        assert!(!loaded_service_is_managed("arguments = {\n\t\t__restore\n"));
     }
 
     #[test]

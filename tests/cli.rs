@@ -20,7 +20,7 @@ fn help_version_and_shell_init_are_available() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("envup 0.1.0"));
+        .stdout(predicate::str::contains("envup 0.1.1"));
 
     for shell in ["fish", "bash", "zsh", "powershell", "pwsh"] {
         envup()
