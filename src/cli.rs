@@ -200,7 +200,25 @@ pub fn completion(kind: ShellKind) -> Result<String> {
     completer
         .write_registration("ENVUP_COMPLETE", "envup", "envup", executable, &mut output)
         .map_err(|error| Error::Message(format!("cannot generate shell completion: {error}")))?;
-    Ok(String::from_utf8(output).expect("clap completion output must be UTF-8"))
+    let output = String::from_utf8(output).expect("clap completion output must be UTF-8");
+    if kind != ShellKind::Powershell {
+        return Ok(output);
+    }
+    let legacy = r#"        $args += " ''";"#;
+    if output.matches(legacy).count() != 1 {
+        return Err(Error::Message(
+            "unexpected PowerShell completion registration".to_owned(),
+        ));
+    }
+    Ok(output.replacen(
+        legacy,
+        r#"        if ($null -eq $PSNativeCommandArgumentPassing -or $PSNativeCommandArgumentPassing -eq 'Legacy') {
+            $args += ' ''""''';
+        } else {
+            $args += " ''";
+        }"#,
+        1,
+    ))
 }
 
 pub fn main_entry() -> i32 {
@@ -376,6 +394,16 @@ mod tests {
         let executable = executable.to_str().unwrap();
         let executable = executable.replace('\\', "\\\\");
         assert!(output.contains(&executable), "{output}");
+    }
+
+    #[test]
+    fn powershell_completion_preserves_empty_words_for_legacy_windows() {
+        let output = completion(ShellKind::Powershell).unwrap();
+        assert!(output.contains("$args += ' ''\"\"''';"), "{output}");
+        assert!(
+            output.contains("$PSNativeCommandArgumentPassing"),
+            "{output}"
+        );
     }
 
     #[test]
