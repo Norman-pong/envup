@@ -1,8 +1,12 @@
 # envup 实施计划
 
-更新时间：2026-12-25
+更新时间：2026-12-26
 
-当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；自动化验收、Windows/Linux/macOS 真实即时会话与新进程验收通过，crates.io 0.2.0 已发布。0.2.0 的 `setup` 简化安装流程已通过自动化、三平台 CI、官方索引全新安装与 macOS 隔离端到端验收；Windows/Linux 的 `setup` 真实入口已在 WindowsTest1787 和 dev:gerrit 验收并完成清理。真实注销重登验收尚未单独执行。0.3.0 新增 `get`、`exec`、结构化导入与列表以及 `uninstall`，已进入 crates.io 和 Homebrew Tap。0.4.0 的 Windows 真实回归和 crates.io 发布须在 CI 成功后执行，不得提前记为完成，Linux systemd 真实用户会话验收未完成。本轮 Linux 隔离自动化验收已于 2026-12-25 在 Ubuntu 22.04 x86_64、Rust 1.100.1 下完成，114 项测试、Clippy、格式检查和 release 构建通过，systemd 测试使用伪 systemctl。本轮新增完整 TOML 导出、replace/merge 导入、独立备注与精简列表；macOS 本机 133 项自动化测试、Clippy、格式检查、release 构建及隔离 CLI 验收通过，新增 Windows 大小写别名、PowerShell 备注/空值转发和 TOML 类型错误脱敏回归。当前主机无 pwsh，PowerShell 参数捕获脚本未实际执行，Windows/Linux 真实平台行为未在本轮重验，0.4.0 尚未发布。
+当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；0.4.0 已发布到 crates.io 和 Homebrew Tap。0.4.0 新增完整 TOML 导出、replace/merge 导入、独立备注与精简列表，并修复 Windows 大小写别名、PowerShell 备注/空值转发和 TOML 类型错误脱敏。发布源码提交 `bdd2d0c` 对应 CI run `51810466224`，三平台格式、Clippy、测试、release 构建及产物上传全部通过；macOS 本机 133 项自动化测试和实际 PowerShell 脚本测试通过。
+
+WindowsTest1787 已在 PowerShell 5.1 下使用临时 `.cmd` 转发同一 CI exe，完成真实注册表、当前进程、TOML、备注、空值、脱敏、列表与重复 sync 回归并清理；SSH 直接 ShellExecute 受管理员策略限制，未将其记为桌面交互启动验收。crates.io 官方索引全新 `CARGO_HOME` 安装、API checksum 与静态源包 SHA-256 核对通过；Tap 提交 `2f1b003` 已推送，远端 formula 的 `brew install --build-from-source`、`brew test`、livecheck 和实际版本检查通过。
+
+0.2.0 的 `setup` 简化安装流程已通过自动化、三平台 CI、官方索引全新安装与 macOS 隔离端到端验收，Windows/Linux 真实入口已在 WindowsTest1787 和 dev:gerrit 验收并清理。本轮 Linux 隔离自动化验收已于 2026-12-25 在 Ubuntu 22.04 x86_64、Rust 1.100.1 下完成，114 项测试、Clippy、格式检查和 release 构建通过，systemd 测试使用伪 systemctl。Linux systemd 真实用户会话验收未完成，三平台真实注销重登周期未单独执行。
 
 ## 1. 项目定位
 
