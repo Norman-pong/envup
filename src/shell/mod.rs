@@ -281,7 +281,7 @@ Remove-Variable envupNativeType, envupNativeSource -ErrorAction SilentlyContinue
 function envup {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     if ($args.Count -gt 0 -and $args[0] -in @('set', 'unset', 'sync')) {
-        $envupCommand = (Get-Command envup -CommandType Application).Source
+        $envupCommand = (Get-Command envup -CommandType Application | Select-Object -First 1).Source
         if ($args[0] -eq 'set' -and $args.Count -eq 4 -and $args[2] -ceq '--' -and $null -ne $args[3] -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
             $envupOutput = $args[3] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
         } elseif ($args[0] -eq 'set' -and $args.Count -ge 2 -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$' -and -not ($args -ccontains '--stdin')) {
@@ -346,10 +346,10 @@ function envup {
         }
         $global:LASTEXITCODE = $envupStatus
     } else {
-        & (Get-Command envup -CommandType Application).Source @args
+        & (Get-Command envup -CommandType Application | Select-Object -First 1).Source @args
     }
 }
-$envupCommand = (Get-Command envup -CommandType Application).Source
+$envupCommand = (Get-Command envup -CommandType Application | Select-Object -First 1).Source
 $envupOutput = & $envupCommand __shell-base64 powershell
 $envupStatus = $LASTEXITCODE
 if ($envupStatus -eq 0 -and $null -ne $envupOutput) {
