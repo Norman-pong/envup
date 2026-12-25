@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::command::{ensure_success, run_output, utf8_stdout};
 use crate::config::{Config, Paths, write_derived};
@@ -10,6 +10,13 @@ const LABEL: &str = "com.zhimingcool.envup";
 const DOMAIN_ENVIRONMENT_KEY: &str = "ENVUP_PREFLIGHT";
 
 pub struct MacOS;
+
+struct UninstallPlan {
+    path: PathBuf,
+    service: String,
+    loaded: bool,
+    remove_plist: bool,
+}
 
 impl Platform for MacOS {
     fn name(&self) -> &'static str {
@@ -59,6 +66,31 @@ impl Platform for MacOS {
         } else {
             ensure_success(&output, "launchctl", "unset environment")
         }
+    }
+
+    fn validate_uninstall(&self, paths: &Paths) -> Result<()> {
+        uninstall_plan(paths).map(|_| ())
+    }
+
+    fn uninstall(&self, paths: &Paths) -> Result<()> {
+        let plan = uninstall_plan(paths)?;
+        if plan.loaded {
+            let output = run_output(
+                "launchctl",
+                ["bootout", &plan.service],
+                "unload LaunchAgent",
+            )?;
+            ensure_success(&output, "launchctl", "unload LaunchAgent")?;
+        }
+        if plan.remove_plist {
+            std::fs::remove_file(&plan.path).map_err(|error| {
+                Error::Message(format!(
+                    "cannot remove LaunchAgent {}: {error}",
+                    plan.path.display()
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     fn install(
@@ -142,6 +174,45 @@ impl Platform for MacOS {
             Ok(Some("LaunchAgent is not loaded".to_owned()))
         }
     }
+}
+
+fn uninstall_plan(paths: &Paths) -> Result<UninstallPlan> {
+    let path = paths.launch_agent_file();
+    let existing = read_optional(&path)?;
+    if existing
+        .as_ref()
+        .is_some_and(|contents| !plist_is_managed(contents))
+    {
+        return Err(Error::Message(format!(
+            "refusing to remove unmanaged LaunchAgent {}",
+            path.display()
+        )));
+    }
+
+    let uid = user_id()?;
+    let service = format!("gui/{uid}/{LABEL}");
+    let status = run_output("launchctl", ["print", &service], "inspect LaunchAgent")?;
+    let loaded = status.status.success();
+    if !loaded && !matches!(status.status.code(), Some(1 | 113)) {
+        return Err(Error::Message(format!(
+            "cannot inspect LaunchAgent {LABEL}: exit status {:?}",
+            status.status.code()
+        )));
+    }
+    if loaded {
+        let output = utf8_stdout(status, "launchctl", "inspect LaunchAgent")?;
+        if !loaded_service_is_managed(&output) {
+            return Err(Error::Message(format!(
+                "refusing to unload unmanaged LaunchAgent {LABEL}"
+            )));
+        }
+    }
+    Ok(UninstallPlan {
+        path,
+        service,
+        loaded,
+        remove_plist: existing.is_some(),
+    })
 }
 
 fn expected_plist(executable: &Path) -> Result<String> {

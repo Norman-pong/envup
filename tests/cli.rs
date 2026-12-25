@@ -20,7 +20,7 @@ fn help_version_and_shell_init_are_available() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("envup 0.2.0"));
+        .stdout(predicate::str::contains("envup 0.3.0"));
 
     for shell in ["fish", "bash", "zsh", "powershell", "pwsh"] {
         envup()
@@ -57,6 +57,249 @@ fn setup_is_the_public_installation_entrypoint() {
 }
 
 #[test]
+fn get_supports_safe_json_and_exact_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "version = 1\n\n[variables]\nEDITOR = \"nvim\"\nAPI_TOKEN = \"abcdefghijklmnop\"\nEMPTY = \"\"\nMULTILINE = \"a\\nb\"\n",
+    )
+    .unwrap();
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "EDITOR"])
+        .assert()
+        .success()
+        .stdout("nvim\n");
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "API_TOKEN"])
+        .assert()
+        .success()
+        .stdout("abcd****mnop\n");
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "EMPTY"])
+        .assert()
+        .success()
+        .stdout("<empty>\n");
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "EMPTY", "--reveal"])
+        .assert()
+        .success()
+        .stdout("");
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "MULTILINE", "--reveal"])
+        .assert()
+        .success()
+        .stdout("a\nb");
+
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "API_TOKEN", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["value"], "abcd****mnop");
+    assert_eq!(json["sensitive"], true);
+    assert_eq!(json["revealed"], false);
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "MISSING", "--json"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("\"code\":\"key_not_found\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_uses_authoritative_environment_and_returns_child_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "version = 1\n\n[variables]\nEDITOR = \"from-config\"\nEMPTY = \"\"\n",
+    )
+    .unwrap();
+    fs::write(
+        config_dir.join("state.toml"),
+        "version = 1\nmanaged_keys = [\"OLD\"]\ndirty = false\n",
+    )
+    .unwrap();
+    let script = r#"test "$EDITOR" = from-config && test "${EMPTY+x}" = x && test "$EMPTY" = '' && test "${OLD+x}" != x && test "$UNRELATED" = keep || exit 9
+exit 23
+"#;
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .env("EDITOR", "from-shell")
+        .env("OLD", "stale")
+        .env("UNRELATED", "keep")
+        .args(["exec", "--", "/bin/sh", "-c", script])
+        .assert()
+        .code(23);
+}
+
+#[test]
+fn import_dry_run_is_side_effect_free_and_reports_json() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    let source = directory.path().join("env-vars.fish");
+    fs::write(&source, "fish_add_path /example\nset -gx EDITOR nvim\n").unwrap();
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "fish", "--skip-path", "--dry-run"])
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Would import 1 variable"))
+        .stderr(predicate::str::contains("skipped fish_add_path"));
+    assert!(!config_dir.exists());
+
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "fish", "--skip-path", "--dry-run", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["added"], 1);
+    assert_eq!(json["warnings"].as_array().unwrap().len(), 1);
+    assert!(!config_dir.exists());
+
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "version = 1\n\n[variables]\nEDITOR = \"other\"\n",
+    )
+    .unwrap();
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "fish", "--skip-path", "--dry-run", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["conflicts"][0]["code"], "import_conflict");
+    assert!(!config_dir.join(".lock").exists());
+    assert!(
+        fs::read_to_string(config_dir.join("config.toml"))
+            .unwrap()
+            .contains("other")
+    );
+
+    fs::write(&source, "set -gx HOME_COPY \"$HOME\"\n").unwrap();
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "fish", "--dry-run", "--json"])
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("\"code\":\"dynamic_expansion\""));
+    assert!(!config_dir.join(".lock").exists());
+
+    fs::write(&source, "export V==ls\n").unwrap();
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "zsh", "--dry-run", "--json"])
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("\"code\":\"dynamic_expansion\""));
+    assert!(!config_dir.join(".lock").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn import_json_accepts_non_utf8_paths() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    let source = directory
+        .path()
+        .join(OsString::from_vec(vec![b'e', b'n', b'v', 0x80]));
+    fs::write(&source, "set -gx EDITOR nvim\n").unwrap();
+
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "fish", "--dry-run", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["path"].is_string());
+    assert!(!config_dir.exists());
+
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["import", "fish", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["path"].is_string());
+    assert!(
+        fs::read_to_string(config_dir.join("config.toml"))
+            .unwrap()
+            .contains("EDITOR = \"nvim\"")
+    );
+}
+
+#[test]
+fn uninstall_dry_run_creates_no_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let config = directory.path().join("config");
+    let mut command = envup();
+    command
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("ENVUP_CONFIG_DIR", &config);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = directory.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let launchctl = bin.join("launchctl");
+        fs::write(&launchctl, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut permissions = fs::metadata(&launchctl).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&launchctl, permissions).unwrap();
+        command.env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+    }
+    command
+        .args(["uninstall", "--shell", "fish", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dry run: no changes made"));
+    assert!(!home.exists());
+    assert!(!config.exists());
+}
+
+#[test]
 fn fish_import_writes_only_the_selected_config_directory() {
     let directory = tempfile::tempdir().unwrap();
     let config_dir = directory.path().join("config");
@@ -69,7 +312,7 @@ fn fish_import_writes_only_the_selected_config_directory() {
 
     envup()
         .env("ENVUP_CONFIG_DIR", &config_dir)
-        .arg("import-fish")
+        .args(["import", "fish"])
         .arg(&source)
         .assert()
         .success()
@@ -85,6 +328,62 @@ fn fish_import_writes_only_the_selected_config_directory() {
 }
 
 #[test]
+fn import_uses_shell_subcommands_and_rejects_legacy_entry() {
+    envup()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("import-fish").not());
+    envup()
+        .args(["import", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fish"))
+        .stdout(predicate::str::contains("bash"))
+        .stdout(predicate::str::contains("zsh"));
+
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    let source = directory.path().join("env-vars.fish");
+    fs::write(&source, "set -gx EDITOR nvim\n").unwrap();
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .arg("import-fish")
+        .arg(&source)
+        .assert()
+        .failure();
+    assert!(!config_dir.exists());
+}
+
+#[test]
+fn bash_and_zsh_imports_write_literal_values() {
+    for shell in ["bash", "zsh"] {
+        let directory = tempfile::tempdir().unwrap();
+        let config_dir = directory.path().join("config");
+        let source = directory.path().join(format!("env-vars.{shell}"));
+        fs::write(
+            &source,
+            "export EDITOR=nvim\nexport EMPTY=\nexport QUOTED=\"hello world\"\nexport LITERAL='$HOME'\n",
+        )
+        .unwrap();
+
+        envup()
+            .env("ENVUP_CONFIG_DIR", &config_dir)
+            .args(["import", shell])
+            .arg(&source)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Imported 4 variables"));
+
+        let config = fs::read_to_string(config_dir.join("config.toml")).unwrap();
+        assert!(config.contains("EDITOR = \"nvim\""));
+        assert!(config.contains("EMPTY = \"\""));
+        assert!(config.contains("QUOTED = \"hello world\""));
+        assert!(config.contains("LITERAL = \"$HOME\""));
+    }
+}
+
+#[test]
 fn fish_import_skip_path_is_explicit_idempotent_and_reported() {
     let directory = tempfile::tempdir().unwrap();
     let config_dir = directory.path().join("config");
@@ -97,7 +396,7 @@ fn fish_import_skip_path_is_explicit_idempotent_and_reported() {
 
     envup()
         .env("ENVUP_CONFIG_DIR", &config_dir)
-        .arg("import-fish")
+        .args(["import", "fish"])
         .arg(&source)
         .assert()
         .failure()
@@ -108,17 +407,17 @@ fn fish_import_skip_path_is_explicit_idempotent_and_reported() {
     for _ in 0..2 {
         envup()
             .env("ENVUP_CONFIG_DIR", &config_dir)
-            .args(["import-fish", "--skip-path"])
+            .args(["import", "fish", "--skip-path"])
             .arg(&source)
             .assert()
             .success()
-            .stdout(predicate::str::contains(
+            .stderr(predicate::str::contains(
                 "Warning: skipped fish_add_path on line 1",
             ))
-            .stdout(predicate::str::contains(
+            .stderr(predicate::str::contains(
                 "Warning: skipped fish_add_path on line 3",
             ))
-            .stdout(predicate::str::contains("Imported 1 variables"));
+            .stdout(predicate::str::contains("Imported 1 variable into config"));
     }
 
     let config = fs::read_to_string(config_dir.join("config.toml")).unwrap();
@@ -139,7 +438,7 @@ fn fish_import_skip_path_rejects_compound_commands_without_writing() {
 
     envup()
         .env("ENVUP_CONFIG_DIR", &config_dir)
-        .args(["import-fish", "--skip-path"])
+        .args(["import", "fish", "--skip-path"])
         .arg(&source)
         .assert()
         .failure()
@@ -156,7 +455,7 @@ fn import_conflicts_do_not_replace_existing_values_or_echo_new_secrets() {
     fs::write(&source, "set -gx API_TOKEN first-example\n").unwrap();
     envup()
         .env("ENVUP_CONFIG_DIR", &config_dir)
-        .arg("import-fish")
+        .args(["import", "fish"])
         .arg(&source)
         .assert()
         .success();
@@ -164,7 +463,7 @@ fn import_conflicts_do_not_replace_existing_values_or_echo_new_secrets() {
     fs::write(&source, "set -gx API_TOKEN replacement-secret\n").unwrap();
     envup()
         .env("ENVUP_CONFIG_DIR", &config_dir)
-        .arg("import-fish")
+        .args(["import", "fish"])
         .arg(&source)
         .assert()
         .failure()

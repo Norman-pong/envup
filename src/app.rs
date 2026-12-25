@@ -1,11 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::path::Path;
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::cli::Command;
+use crate::cli::{Command, ImportCommand};
 use crate::config::{Config, State, Store, read_prefix, validate_key, validate_value};
 use crate::error::{Error, Result};
+use crate::migrate::ImportShell;
 use crate::platform::Platform;
 use crate::redact::display_value;
 use crate::setup::{self, Context};
@@ -14,15 +16,29 @@ use crate::shell::{self, ShellSnapshot};
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub message: String,
+    pub diagnostics: String,
     pub shell: Option<ShellSnapshot>,
+    pub exit_code: Option<i32>,
 }
 
 impl Outcome {
     fn plain(message: String) -> Self {
         Self {
             message,
+            diagnostics: String::new(),
             shell: None,
+            exit_code: None,
         }
+    }
+
+    fn with_exit_code(mut self, exit_code: i32) -> Self {
+        self.exit_code = Some(exit_code);
+        self
+    }
+
+    fn with_diagnostics(mut self, diagnostics: String) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 }
 
@@ -49,7 +65,19 @@ pub fn execute(
             set(&key, &value, store, platform, shell_assisted)
         }
         Command::Unset { key } => unset(&key, store, platform, shell_assisted),
-        Command::List { issues } => list(store, platform, issues).map(Outcome::plain),
+        Command::Get { key, json, reveal } => get(
+            store,
+            &key,
+            json,
+            reveal,
+            platform.keys_are_case_insensitive(),
+        ),
+        Command::Exec { command } => exec(store, command, platform.keys_are_case_insensitive()),
+        Command::List {
+            issues,
+            json,
+            fail_on_issues,
+        } => list(store, platform, issues, json, fail_on_issues),
         Command::Setup { shell, dry_run } => setup(store, platform, shell, dry_run),
         Command::Sync => sync(store, platform, shell_assisted, true),
         Command::Init { shell: kind } => {
@@ -59,21 +87,352 @@ pub fn execute(
                 &completions,
             )))
         }
-        Command::ImportFish { path, skip_path } => {
-            let report = crate::migrate::import_with_skip_path(&path, store, skip_path)?;
-            let mut message = String::new();
-            for line in report.skipped_path_lines {
-                message.push_str(&format!(
-                    "Warning: skipped fish_add_path on line {line}; migrate PATH separately.\n"
-                ));
-            }
-            message.push_str(&format!(
-                "Imported {} variables into config; run envup sync to apply them.\n",
-                report.count
-            ));
-            Ok(Outcome::plain(message))
+        Command::Import { command } => {
+            let (shell, path, skip_path, dry_run, json) = match command {
+                ImportCommand::Fish {
+                    path,
+                    skip_path,
+                    dry_run,
+                    json,
+                } => (ImportShell::Fish, path, skip_path, dry_run, json),
+                ImportCommand::Bash {
+                    path,
+                    dry_run,
+                    json,
+                } => (ImportShell::Bash, path, false, dry_run, json),
+                ImportCommand::Zsh {
+                    path,
+                    dry_run,
+                    json,
+                } => (ImportShell::Zsh, path, false, dry_run, json),
+            };
+            import_environment(shell, &path, store, skip_path, dry_run, json)
+        }
+        Command::Uninstall { shell, dry_run } => uninstall(store, platform, shell, dry_run),
+    }
+}
+
+fn get(
+    store: &Store,
+    key: &str,
+    json: bool,
+    reveal: bool,
+    case_insensitive: bool,
+) -> Result<Outcome> {
+    validate_key(key)?;
+    let config = store.load_config()?;
+    let key = config_key(&config, key, case_insensitive).ok_or_else(|| {
+        Error::coded(
+            "key_not_found",
+            format!("environment variable {key} is not managed"),
+        )
+    })?;
+    let value = &config.variables[key];
+    let sensitive = crate::redact::is_sensitive(&config, key, value);
+    if json {
+        let displayed = if reveal || !sensitive || value.is_empty() {
+            value.clone()
+        } else {
+            crate::redact::display_single_value(&config, key, value)
+        };
+        let output = serde_json::json!({
+            "schema": 1,
+            "key": key,
+            "value": displayed,
+            "sensitive": sensitive,
+            "empty": value.is_empty(),
+            "revealed": reveal,
+        });
+        return Ok(Outcome::plain(format!("{output}\n")));
+    }
+    if reveal {
+        return Ok(Outcome::plain(value.clone()));
+    }
+    Ok(Outcome::plain(format!(
+        "{}\n",
+        crate::redact::display_single_value(&config, key, value)
+    )))
+}
+
+fn exec(
+    store: &Store,
+    arguments: Vec<std::ffi::OsString>,
+    case_insensitive: bool,
+) -> Result<Outcome> {
+    let Some(program) = arguments.first() else {
+        return Err(Error::coded(
+            "invalid_arguments",
+            "exec requires a command; use envup exec -- COMMAND [ARGS...]",
+        ));
+    };
+    let (config, state) = {
+        let _lock = store.lock()?;
+        let config = store.load_config()?;
+        let state = store.load_state()?;
+        (config, state)
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(&arguments[1..]);
+    for key in managed_keys_for_platform(&config, &state, case_insensitive) {
+        if let Some(value) = config.variables.get(&key) {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
         }
     }
+    let status = command.status().map_err(|error| {
+        Error::coded("exec_failed", format!("cannot start exec command: {error}"))
+    })?;
+    Ok(Outcome::plain(String::new()).with_exit_code(exit_status_code(status)))
+}
+
+#[cfg(unix)]
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+
+    if let Some(signal) = status.signal() {
+        return 128 + signal;
+    }
+    raw_exit_code(status.code())
+}
+
+#[cfg(not(unix))]
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    raw_exit_code(status.code())
+}
+
+fn raw_exit_code(code: Option<i32>) -> i32 {
+    code.unwrap_or(1)
+}
+
+fn import_environment(
+    shell: ImportShell,
+    path: &Path,
+    store: &Store,
+    skip_path: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<Outcome> {
+    if dry_run {
+        let preview = crate::migrate::preview_import_shell(shell, path, store, skip_path)?;
+        let ok = preview.conflicts.is_empty();
+        if json {
+            let warnings = import_warnings(&preview.report.skipped_path_lines);
+            let conflicts = preview
+                .conflicts
+                .iter()
+                .map(|key| serde_json::json!({"key": key, "code": "import_conflict"}))
+                .collect::<Vec<_>>();
+            let output = serde_json::json!({
+                "schema": 1,
+                "shell": shell.id(),
+                "path": path.display().to_string(),
+                "dry_run": true,
+                "ok": ok,
+                "importable": preview.report.count - preview.conflicts.len(),
+                "added": preview.added,
+                "unchanged": preview.unchanged,
+                "conflicts": conflicts,
+                "skipped_path_lines": preview.report.skipped_path_lines,
+                "warnings": warnings,
+                "errors": if ok { serde_json::json!([]) } else { serde_json::json!(conflicts) },
+            });
+            let outcome = Outcome::plain(format!("{output}\n"));
+            return Ok(if ok {
+                outcome
+            } else {
+                outcome.with_exit_code(1)
+            });
+        }
+        let mut diagnostics = skipped_path_diagnostics(&preview.report.skipped_path_lines);
+        for key in &preview.conflicts {
+            diagnostics.push_str(&format!(
+                "Conflict: {key}; resolve it in config.toml before importing.\n"
+            ));
+        }
+        let message = format!(
+            "Would import {} {} ({} new, {} unchanged); no files changed.\n",
+            preview.report.count,
+            variable_noun(preview.report.count),
+            preview.added,
+            preview.unchanged
+        );
+        let outcome = Outcome::plain(message).with_diagnostics(diagnostics);
+        return Ok(if ok {
+            outcome
+        } else {
+            outcome.with_exit_code(1)
+        });
+    }
+
+    let report = crate::migrate::import_shell(shell, path, store, skip_path)?;
+    if json {
+        let output = serde_json::json!({
+            "schema": 1,
+            "shell": shell.id(),
+            "path": path.display().to_string(),
+            "dry_run": false,
+            "ok": true,
+            "imported": report.count,
+            "skipped_path_lines": report.skipped_path_lines,
+            "warnings": import_warnings(&report.skipped_path_lines),
+        });
+        return Ok(Outcome::plain(format!("{output}\n")));
+    }
+    let diagnostics = skipped_path_diagnostics(&report.skipped_path_lines);
+    let message = format!(
+        "Imported {} {} into config; run envup sync to apply them.\n",
+        report.count,
+        variable_noun(report.count)
+    );
+    Ok(Outcome::plain(message).with_diagnostics(diagnostics))
+}
+
+fn variable_noun(count: usize) -> &'static str {
+    if count == 1 { "variable" } else { "variables" }
+}
+
+fn skipped_path_diagnostics(lines: &[usize]) -> String {
+    let mut diagnostics = String::new();
+    for line in lines {
+        diagnostics.push_str(&format!(
+            "Warning: skipped fish_add_path on line {line}; migrate PATH separately.\n"
+        ));
+    }
+    diagnostics
+}
+
+fn import_warnings(lines: &[usize]) -> Vec<serde_json::Value> {
+    lines
+        .iter()
+        .map(|line| {
+            serde_json::json!({
+                "code": "path_skipped",
+                "line": line,
+                "message": "standalone fish_add_path was skipped; migrate PATH separately",
+            })
+        })
+        .collect()
+}
+
+fn uninstall(
+    store: &Store,
+    platform: &dyn Platform,
+    requested_shell: Option<shell::ShellKind>,
+    dry_run: bool,
+) -> Result<Outcome> {
+    let context = Context::discover()?;
+    uninstall_with_context(&context, store, platform, requested_shell, dry_run)
+}
+
+fn uninstall_with_context(
+    context: &Context,
+    store: &Store,
+    platform: &dyn Platform,
+    requested_shell: Option<shell::ShellKind>,
+    dry_run: bool,
+) -> Result<Outcome> {
+    let kind = context.shell_kind(requested_shell)?;
+    if dry_run {
+        platform.validate_uninstall(store.paths())?;
+        let config = store.load_config()?;
+        let state = store.load_state()?;
+        let keys = managed_keys(&config, &state);
+        let removal = setup::uninstall_shell(context, kind, true)?;
+        let key_list = keys.into_iter().collect::<Vec<_>>().join(", ");
+        return Ok(Outcome::plain(format!(
+            "Dry run: no changes made.\n{}Would remove {} integration and clear these managed keys: {}\nConfiguration would be preserved at {}.\n",
+            removal.preview(),
+            platform.name(),
+            if key_list.is_empty() {
+                "<none>"
+            } else {
+                &key_list
+            },
+            store.paths().config_file().display()
+        )));
+    }
+
+    let _lock = store.lock()?;
+    platform.preflight(store.paths())?;
+    platform.validate_uninstall(store.paths())?;
+    let config = store.load_config()?;
+    let state = store.load_state()?;
+    let keys = managed_keys(&config, &state);
+    let removal = setup::uninstall_shell(context, kind, false).map_err(|error| {
+        Error::coded(
+            "partial_failure",
+            format!("uninstall is incomplete:\n{error}\nRun `envup uninstall` to finish removal."),
+        )
+    })?;
+
+    let mut report = Report::default();
+    report
+        .successes
+        .push(format!("{} shell integration", kind.name()));
+    record_result(
+        &mut report,
+        platform.name(),
+        "uninstall",
+        "integration",
+        platform.uninstall(store.paths()),
+    );
+    if !report.failures.is_empty() {
+        return Err(uninstall_partial_error(
+            report,
+            Some("managed session variables"),
+        ));
+    }
+    for key in &keys {
+        record_result(
+            &mut report,
+            platform.name(),
+            "unset environment",
+            key,
+            platform.unset(key),
+        );
+    }
+    if !report.failures.is_empty() {
+        return Err(uninstall_partial_error(report, None));
+    }
+
+    let state_path = store.paths().state_file();
+    match std::fs::remove_file(&state_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            report
+                .failures
+                .push(format!("remove state {}: {error}", state_path.display()));
+            return Err(uninstall_partial_error(report, None));
+        }
+    }
+
+    let mut message = removal.completed();
+    message.push_str(&format!(
+        "✓ Removed {} integration and cleared {} managed {}.\nConfiguration preserved at {}. Restart your terminal.\n",
+        platform.name(),
+        keys.len(),
+        variable_noun(keys.len()),
+        store.paths().config_file().display()
+    ));
+    Ok(Outcome::plain(message))
+}
+
+fn uninstall_partial_error(report: Report, skipped: Option<&str>) -> Error {
+    let mut message = String::from("uninstall is incomplete:");
+    if !report.successes.is_empty() {
+        message.push_str("\n  succeeded:\n    - ");
+        message.push_str(&report.successes.join("\n    - "));
+    }
+    message.push_str("\n  failed:\n    - ");
+    message.push_str(&report.failures.join("\n    - "));
+    if let Some(skipped) = skipped {
+        message.push_str("\n  skipped:\n    - ");
+        message.push_str(skipped);
+    }
+    message.push_str("\nRun `envup uninstall` to finish removal.");
+    Error::coded("partial_failure", message)
 }
 
 pub fn restore(store: &Store, platform: &dyn Platform) -> Result<()> {
@@ -121,17 +480,18 @@ fn setup_with_context(
     };
     let mut message = installation.completed();
     message.push_str(&outcome.message);
+    let mut diagnostics = outcome.diagnostics;
     if !setup::executable_is_on_path(context, &executable) {
         let directory = executable
             .parent()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| executable.display().to_string());
-        message.push_str(&format!(
+        diagnostics.push_str(&format!(
             "Warning: envup is not available through PATH. Add {directory} to PATH before restarting your terminal.\n"
         ));
     }
     message.push_str("Restart your terminal to activate envup.\n");
-    Ok(Outcome::plain(message))
+    Ok(Outcome::plain(message).with_diagnostics(diagnostics))
 }
 
 fn set(
@@ -392,7 +752,9 @@ fn mutation_outcome(
     };
     Outcome {
         message,
+        diagnostics: String::new(),
         shell: Some(ShellSnapshot::new(config, previous)),
+        exit_code: None,
     }
 }
 
@@ -423,6 +785,21 @@ fn record_result(report: &mut Report, platform: &str, action: &str, key: &str, r
     }
 }
 
+fn config_key<'a>(config: &'a Config, key: &str, case_insensitive: bool) -> Option<&'a str> {
+    if case_insensitive {
+        config
+            .variables
+            .keys()
+            .find(|candidate| candidate.eq_ignore_ascii_case(key))
+            .map(String::as_str)
+    } else {
+        config
+            .variables
+            .get_key_value(key)
+            .map(|(key, _)| key.as_str())
+    }
+}
+
 fn canonical_key(config: &Config, state: &State, key: &str, case_insensitive: bool) -> String {
     if case_insensitive {
         return config
@@ -442,12 +819,63 @@ fn managed_keys(config: &Config, state: &State) -> BTreeSet<String> {
     keys
 }
 
+fn managed_keys_for_platform(
+    config: &Config,
+    state: &State,
+    case_insensitive: bool,
+) -> BTreeSet<String> {
+    let keys = managed_keys(config, state);
+    if !case_insensitive {
+        return keys;
+    }
+
+    let mut canonical = BTreeMap::new();
+    for key in keys {
+        let normalized = key.to_ascii_lowercase();
+        if config.variables.contains_key(&key) {
+            canonical.insert(normalized, key);
+        } else {
+            canonical.entry(normalized).or_insert(key);
+        }
+    }
+    canonical.into_values().collect()
+}
+
 fn executable() -> Result<std::path::PathBuf> {
     std::env::current_exe()
         .map_err(|error| Error::Message(format!("cannot locate envup executable: {error}")))
 }
 
-fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<String> {
+struct ListEntry {
+    key: String,
+    value: String,
+    shell: String,
+    session: String,
+    note: String,
+    sensitive: bool,
+    empty: bool,
+    issue: bool,
+}
+
+impl ListEntry {
+    fn cells(&self) -> [String; 5] {
+        [
+            self.key.clone(),
+            self.value.clone(),
+            self.shell.clone(),
+            self.session.clone(),
+            self.note.clone(),
+        ]
+    }
+}
+
+fn list(
+    store: &Store,
+    platform: &dyn Platform,
+    issues_only: bool,
+    json: bool,
+    fail_on_issues: bool,
+) -> Result<Outcome> {
     let _lock = store.lock()?;
     let config = store.load_config()?;
     let state = store.load_state()?;
@@ -457,11 +885,8 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
         Ok(issue) => issue,
         Err(error) => Some(error.to_string()),
     };
-    if keys.is_empty() && !state.dirty && integration_issue.is_none() {
-        return Ok("No managed variables.\n".to_owned());
-    }
 
-    let mut rows = Vec::new();
+    let mut entries = Vec::new();
     for key in &keys {
         let desired = config.variables.get(key);
         let process = std::env::var_os(key);
@@ -478,9 +903,6 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
         let issue = process_status != "ok" && process_status != "cleared"
             || session_status != "ok" && session_status != "cleared"
             || pending;
-        if issues_only && !issue {
-            continue;
-        }
         let mut note = String::new();
         if pending {
             note.push_str("configuration changed; run sync");
@@ -491,34 +913,94 @@ fn list(store: &Store, platform: &dyn Platform, issues_only: bool) -> Result<Str
             }
             note.push_str(&error.to_string());
         }
-        rows.push([
-            key.clone(),
-            display_value(&config, key),
-            process_status.to_owned(),
-            session_status.to_owned(),
+        entries.push(ListEntry {
+            key: key.clone(),
+            value: display_value(&config, key),
+            shell: process_status.to_owned(),
+            session: session_status.to_owned(),
             note,
-        ]);
+            sensitive: crate::redact::is_sensitive(
+                &config,
+                key,
+                desired.map_or("", String::as_str),
+            ),
+            empty: desired.is_some_and(String::is_empty),
+            issue,
+        });
+    }
+
+    let has_issues =
+        state.dirty || integration_issue.is_some() || entries.iter().any(|entry| entry.issue);
+    if issues_only {
+        entries.retain(|entry| entry.issue);
+    }
+
+    if json {
+        let variables = entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "key": entry.key,
+                    "value": entry.value,
+                    "sensitive": entry.sensitive,
+                    "empty": entry.empty,
+                    "shell": entry.shell,
+                    "session": entry.session,
+                    "notes": if entry.note.is_empty() {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!([entry.note])
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let output = serde_json::json!({
+            "schema": 1,
+            "issues": has_issues,
+            "recovery_pending": state.dirty,
+            "integration": {
+                "ok": integration_issue.is_none(),
+                "message": integration_issue,
+            },
+            "variables": variables,
+        });
+        let outcome = Outcome::plain(format!("{output}\n"));
+        return Ok(if fail_on_issues && has_issues {
+            outcome.with_exit_code(3)
+        } else {
+            outcome
+        });
     }
 
     let mut output = String::new();
-    if !rows.is_empty() {
-        output.push_str(&render_table(&rows));
-    }
-    if state.dirty {
-        output.push_str("Recovery pending; run `envup sync`.\n");
-    }
-    if let Some(issue) = &integration_issue {
-        output.push_str(&format!("Integration: {issue}\n"));
-        if store.paths().state_file().is_file() {
-            output.push_str("Run `envup sync` to repair platform integration.\n");
-        } else {
-            output.push_str("Run `envup setup` to complete installation.\n");
+    if keys.is_empty() && !state.dirty && integration_issue.is_none() {
+        output.push_str("No managed variables.\n");
+    } else {
+        if !entries.is_empty() {
+            let rows = entries.iter().map(ListEntry::cells).collect::<Vec<_>>();
+            output.push_str(&render_table(&rows));
+        }
+        if state.dirty {
+            output.push_str("Recovery pending; run `envup sync`.\n");
+        }
+        if let Some(issue) = &integration_issue {
+            output.push_str(&format!("Integration: {issue}\n"));
+            if store.paths().state_file().is_file() {
+                output.push_str("Run `envup sync` to repair platform integration.\n");
+            } else {
+                output.push_str("Run `envup setup` to complete installation.\n");
+            }
+        }
+        if issues_only && entries.is_empty() && !state.dirty && integration_issue.is_none() {
+            output.push_str("No synchronization issues.\n");
         }
     }
-    if issues_only && rows.is_empty() && !state.dirty && integration_issue.is_none() {
-        output.push_str("No synchronization issues.\n");
-    }
-    Ok(output)
+    let outcome = Outcome::plain(output);
+    Ok(if fail_on_issues && has_issues {
+        outcome.with_exit_code(3)
+    } else {
+        outcome
+    })
 }
 
 fn render_table(rows: &[[String; 5]]) -> String {
@@ -584,6 +1066,7 @@ mod tests {
         failures: Mutex<BTreeSet<String>>,
         installs: Mutex<usize>,
         recovery_attempts: Mutex<Vec<bool>>,
+        uninstalls: Mutex<usize>,
         integration_issue: Mutex<Option<String>>,
         case_insensitive: bool,
     }
@@ -634,6 +1117,25 @@ mod tests {
             Ok(())
         }
 
+        fn validate_uninstall(&self, _paths: &Paths) -> Result<()> {
+            if self.failures.lock().unwrap().contains("validate_uninstall") {
+                Err(Error::Message(
+                    "injected uninstall validation failure".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn uninstall(&self, _paths: &Paths) -> Result<()> {
+            *self.uninstalls.lock().unwrap() += 1;
+            if self.failures.lock().unwrap().contains("uninstall") {
+                Err(Error::Message("injected uninstall failure".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+
         fn install(
             &self,
             _config: &Config,
@@ -665,6 +1167,77 @@ mod tests {
             value: Some(value.to_owned()),
             stdin: false,
         }
+    }
+
+    #[test]
+    fn raw_exit_codes_preserve_nonzero_and_wide_windows_values() {
+        assert_eq!(raw_exit_code(Some(0)), 0);
+        assert_eq!(raw_exit_code(Some(-1)), -1);
+        assert_eq!(raw_exit_code(Some(256)), 256);
+        assert_eq!(raw_exit_code(Some(i32::MIN)), i32::MIN);
+        assert_eq!(raw_exit_code(None), 1);
+    }
+
+    #[test]
+    fn get_uses_case_insensitive_platform_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("Path".to_owned(), "value".to_owned());
+        store.save_config(&config).unwrap();
+
+        let outcome = get(&store, "PATH", false, false, true).unwrap();
+        assert_eq!(outcome.message, "value\n");
+    }
+
+    #[test]
+    fn case_insensitive_managed_keys_prefer_config_casing() {
+        let mut config = Config::default();
+        config.variables.insert("PATH".to_owned(), "new".to_owned());
+        let mut state = State::default();
+        state.managed_keys.insert("Path".to_owned());
+        state.managed_keys.insert("OLD".to_owned());
+
+        let keys = managed_keys_for_platform(&config, &state, true);
+        assert_eq!(keys, BTreeSet::from(["PATH".to_owned(), "OLD".to_owned()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_waits_for_the_config_snapshot_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(Paths::from_root(directory.path())));
+        let lock = store.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let child_store = Arc::clone(&store);
+        let child = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            exec(
+                &child_store,
+                vec![
+                    std::ffi::OsString::from("/bin/sh"),
+                    std::ffi::OsString::from("-c"),
+                    std::ffi::OsString::from("exit 0"),
+                ],
+                false,
+            )
+            .unwrap();
+            finished_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            finished_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        drop(lock);
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        child.join().unwrap();
     }
 
     #[test]
@@ -912,12 +1485,201 @@ mod tests {
         let store = Store::new(Paths::from_root(directory.path()));
         let platform = FakePlatform::default();
         *platform.integration_issue.lock().unwrap() = Some("test integration drift".to_owned());
-        let outcome = execute(Command::List { issues: true }, &store, &platform, false).unwrap();
+        let outcome = execute(
+            Command::List {
+                issues: true,
+                json: false,
+                fail_on_issues: false,
+            },
+            &store,
+            &platform,
+            false,
+        )
+        .unwrap();
         assert!(
             outcome
                 .message
                 .contains("Integration: test integration drift")
         );
+    }
+
+    #[test]
+    fn list_json_reports_issues_and_supports_status_three() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("ENVUP_LIST_JSON_TEST".to_owned(), "value".to_owned());
+        store.save_config(&config).unwrap();
+        let platform = FakePlatform::default();
+        let outcome = execute(
+            Command::List {
+                issues: false,
+                json: true,
+                fail_on_issues: true,
+            },
+            &store,
+            &platform,
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code, Some(3));
+        let json: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["issues"], true);
+        assert_eq!(json["variables"][0]["key"], "ENVUP_LIST_JSON_TEST");
+        assert_eq!(json["variables"][0]["session"], "missing");
+    }
+
+    #[test]
+    fn uninstall_is_idempotent_and_preserves_authoritative_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let context = Context::at(&home);
+        setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap();
+        execute(set_command("EDITOR", "nvim"), &store, &platform, true).unwrap();
+        let config_before = std::fs::read(store.paths().config_file()).unwrap();
+
+        for _ in 0..2 {
+            uninstall_with_context(
+                &context,
+                &store,
+                &platform,
+                Some(crate::shell::ShellKind::Fish),
+                false,
+            )
+            .unwrap();
+        }
+        assert!(!home.join(".config/fish/conf.d/envup.fish").exists());
+        assert!(platform.values.lock().unwrap().is_empty());
+        assert_eq!(*platform.uninstalls.lock().unwrap(), 2);
+        assert_eq!(
+            std::fs::read(store.paths().config_file()).unwrap(),
+            config_before
+        );
+        assert!(!store.paths().state_file().exists());
+    }
+
+    #[test]
+    fn uninstall_dry_run_does_not_write_or_call_platform() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let context = Context::at(&home);
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        store.save_config(&config).unwrap();
+        crate::setup::install_shell(&context, crate::shell::ShellKind::Fish, false).unwrap();
+        let integration = home.join(".config/fish/conf.d/envup.fish");
+        let before = std::fs::read(&integration).unwrap();
+
+        uninstall_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&integration).unwrap(), before);
+        assert!(!store.paths().lock_file().exists());
+        assert_eq!(*platform.uninstalls.lock().unwrap(), 0);
+        assert!(platform.values.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn uninstall_failure_preserves_recovery_and_retry_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let context = Context::at(&home);
+        setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap();
+        execute(set_command("EDITOR", "nvim"), &store, &platform, true).unwrap();
+        let config_before = std::fs::read(store.paths().config_file()).unwrap();
+        platform.fail("unset");
+
+        let error = uninstall_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "partial_failure");
+        assert!(error.to_string().contains("envup uninstall"));
+        assert!(store.paths().state_file().exists());
+        assert_eq!(
+            std::fs::read(store.paths().config_file()).unwrap(),
+            config_before
+        );
+
+        platform.failures.lock().unwrap().clear();
+        uninstall_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap();
+        assert!(platform.values.lock().unwrap().is_empty());
+        assert!(!store.paths().state_file().exists());
+    }
+
+    #[test]
+    fn uninstall_validation_failure_leaves_shell_integration_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let context = Context::at(&home);
+        setup_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap();
+        execute(set_command("EDITOR", "nvim"), &store, &platform, true).unwrap();
+        let integration = home.join(".config/fish/conf.d/envup.fish");
+        let before = std::fs::read(&integration).unwrap();
+        platform.fail("validate_uninstall");
+
+        let error = uninstall_with_context(
+            &context,
+            &store,
+            &platform,
+            Some(crate::shell::ShellKind::Fish),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("validation"));
+        assert_eq!(std::fs::read(&integration).unwrap(), before);
+        assert_eq!(platform.values.lock().unwrap()["EDITOR"], "nvim");
+        assert!(store.paths().state_file().exists());
     }
 
     #[test]
@@ -1050,10 +1812,30 @@ mod tests {
         let platform = FakePlatform::default();
         *platform.integration_issue.lock().unwrap() = Some("test integration missing".to_owned());
 
-        let outcome = execute(Command::List { issues: true }, &store, &platform, false).unwrap();
+        let outcome = execute(
+            Command::List {
+                issues: true,
+                json: false,
+                fail_on_issues: false,
+            },
+            &store,
+            &platform,
+            false,
+        )
+        .unwrap();
         assert!(outcome.message.contains("envup setup"));
         store.save_state(&State::default()).unwrap();
-        let outcome = execute(Command::List { issues: true }, &store, &platform, false).unwrap();
+        let outcome = execute(
+            Command::List {
+                issues: true,
+                json: false,
+                fail_on_issues: false,
+            },
+            &store,
+            &platform,
+            false,
+        )
+        .unwrap();
         assert!(outcome.message.contains("envup sync"));
     }
 

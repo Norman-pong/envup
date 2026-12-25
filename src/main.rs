@@ -1,3 +1,3 @@
-fn main() -> std::process::ExitCode {
-    envup::cli::main_entry()
+fn main() {
+    std::process::exit(envup::cli::main_entry());
 }

@@ -117,6 +117,14 @@ impl Platform for Windows {
         broadcast_change()
     }
 
+    fn validate_uninstall(&self, _paths: &Paths) -> Result<()> {
+        Ok(())
+    }
+
+    fn uninstall(&self, _paths: &Paths) -> Result<()> {
+        Ok(())
+    }
+
     fn install(
         &self,
         _config: &Config,

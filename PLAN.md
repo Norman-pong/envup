@@ -1,8 +1,8 @@
 # envup 实施计划
 
-更新时间：2026-12-24
+更新时间：2026-12-25
 
-当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；自动化验收、Windows/Linux/macOS 真实即时会话与新进程验收通过，crates.io 0.2.0 已发布。0.2.0 的 `setup` 简化安装流程已通过自动化、三平台 CI、官方索引全新安装与 macOS 隔离端到端验收；Windows/Linux 的 `setup` 真实入口已在 WindowsTest1787 和 dev:gerrit 验收并完成清理。真实注销重登验收尚未单独执行。
+当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；自动化验收、Windows/Linux/macOS 真实即时会话与新进程验收通过，crates.io 0.2.0 已发布。0.2.0 的 `setup` 简化安装流程已通过自动化、三平台 CI、官方索引全新安装与 macOS 隔离端到端验收；Windows/Linux 的 `setup` 真实入口已在 WindowsTest1787 和 dev:gerrit 验收并完成清理。真实注销重登验收尚未单独执行。0.3.0 新增 `get`、`exec`、结构化导入与列表以及 `uninstall`；本轮 Windows 真实回归和 crates.io 发布须在 CI 成功后执行，不得提前记为完成，Linux systemd 真实用户会话验收未完成。本轮 Linux 隔离自动化验收已于 2026-12-25 在 Ubuntu 22.04 x86_64、Rust 1.100.1 下完成，114 项测试、Clippy、格式检查和 release 构建通过，systemd 测试使用伪 systemctl。
 
 ## 1. 项目定位
 
@@ -38,14 +38,17 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 | `envup set KEY VALUE` | 写入持久配置并同步系统会话；通过 shell 集成更新当前 shell |
 | `envup set KEY --stdin` | 从标准输入读取单个值，避免敏感值出现在命令参数中 |
 | `envup unset KEY` | 从配置、当前 shell 和系统会话删除；操作幂等，无需 `--force` |
-| `envup list` | 列出受管变量及配置、当前进程环境、系统会话之间的一致性 |
-| `envup list --issues` | 只显示缺失、漂移、集成异常和上次未完成的操作 |
+| `envup get KEY [--json] [--reveal]` | 从权威配置读取单键；默认脱敏，`--reveal` 输出无附加换行的原始值 |
+| `envup exec -- COMMAND [ARGS...]` | 用权威配置覆盖子进程环境并清理陈旧受管键，不写父 shell 或平台状态 |
+| `envup list [--issues] [--json] [--fail-on-issues]` | 列出受管变量一致性；`--fail-on-issues` 在发现问题时返回 3 |
 | `envup setup` | 检测 shell，安装启动集成并执行首次平台同步；重复执行幂等 |
 | `envup setup --shell SHELL` | 显式选择 Fish、Bash、Zsh 或 PowerShell，覆盖 `$SHELL` 检测 |
 | `envup setup --dry-run` | 展示启动文件和平台操作，不创建目录、锁文件或任何集成 |
 | `envup sync` | 以配置为目标状态重放同步，安装或修复平台集成，并清理已知的陈旧变量 |
 | `envup init SHELL` | 高级入口：输出 shell 集成代码，不写文件；从主命令帮助隐藏 |
-| `envup import-fish [--skip-path] PATH` | 从旧 Fish 环境文件导入持久配置；不执行或 source 原文件；`--skip-path` 显式跳过独立 PATH 操作并逐行警告 |
+| `envup import fish [--skip-path] [--dry-run] [--json] PATH` | 从旧 Fish 环境文件导入持久配置；不执行或 source 原文件；`--skip-path` 显式跳过独立 PATH 操作并逐行警告 |
+| `envup import bash [--dry-run] [--json] PATH` / `envup import zsh [--dry-run] [--json] PATH` | 从 Bash/Zsh 文件导入字面 `export KEY=VALUE`；不执行或 source 原文件 |
+| `envup uninstall [--shell SHELL] [--dry-run]` | 移除 envup 拥有的 Shell/平台集成并清除受管会话变量，保留 `config.toml`，失败后幂等重试 |
 
 首版只保留上述命令和必要的全局 `--help`、`--version`。交互式 TUI、远程同步、profile 切换和插件系统不在首版范围内。
 
@@ -56,7 +59,10 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 - `set --stdin` 与位置参数 `VALUE` 互斥；标准输入只移除末尾一个换行，其他内容按原值处理。
 - `unset` 可以清除配置已经不存在、但状态记录或系统会话中仍存在的变量。
 - 直接调用二进制无法修改父 shell。没有 shell 包装时，其余目标仍执行，并明确提示当前 shell 未更新。
-- `list` 的默认输出只展示脱敏后的目标值和各目标状态，不批量打印系统环境中的其他变量。
+- `list` 的默认输出只展示脱敏后的目标值和各目标状态，不批量打印系统环境中的其他变量；`--json` 使用带版本的 schema，`--fail-on-issues` 发现问题时返回 3。
+- `get` 只读取权威配置；空值与缺失严格区分，默认脱敏，`--reveal` 不附加换行且必须显式指定。
+- `exec` 只修改子进程环境，配置覆盖继承值并清除已不受管的旧键；命令参数按操作系统参数传递，不经过 shell 拼接，子进程退出状态返回调用者。
+- `get --json`、`list --json` 和导入 dry-run JSON 提供稳定机器错误码，警告进入结构化 `warnings`，不混入表格。
 
 ## 3. 状态模型与文件布局
 
@@ -159,6 +165,8 @@ Fish 使用独立文件；Bash 同时安装交互与登录入口；其他 shell 
 
 `setup` 写入 shell 集成后，复用带同一把用户锁的 `sync` 核心完成首次平台同步。平台失败时必须报告 shell 已成功而平台未完成，并保留 `sync` 恢复路径。成功后明确提示用户重开终端，不能声称已经修改父 shell。
 
+`uninstall` 先规划并校验全部启动文件，再移除确认属于 envup 的集成和平台受管值；Bash 扫描全部交互与登录候选文件。保留用户内容、符号链接和 `config.toml`，失败保留原状态并提示重跑 `envup uninstall`，成功清理状态文件。dry-run 不获取锁或调用任何平台写入。macOS 仅卸载归属已确认的 LaunchAgent；Linux 删除专用 environment.d 文件后每次都重载，确保上次失败可恢复。
+
 高级或自定义安装仍可显式求值：
 
 ```bash
@@ -245,9 +253,9 @@ tests/
 
 按实际实现规模合并小模块，不为保持目录形状制造空抽象。平台后端和 shell 编码依赖窄接口，核心用例通过伪后端测试。
 
-## 9. Fish 配置迁移
+## 9. Shell 配置迁移
 
-`import-fish` 仅支持旧工具生成的 `set -gx KEY VALUE` 形式：
+`import fish` 仅支持旧工具生成的 `set -gx KEY VALUE` 形式：
 
 - 支持无引号、单引号和纯字面双引号值；双引号内只解码 Fish 实际支持的 `\"`、`\\`、`\$` 转义。
 - 双引号内未转义的 `$` 可能触发变量或命令展开，必须拒绝并给出行号；不得执行展开或误存为字面值。
@@ -257,6 +265,8 @@ tests/
 - 保留原文件不变，导入过程使用同一原子配置写入和锁。
 - 首阶段只合并权威配置，由用户检查后运行 `envup sync`。
 - 重复导入必须幂等，同名键的冲突策略必须在写入前明确展示。
+
+`import bash` 和 `import zsh` 仅支持字面 `export KEY=VALUE`，允许无引号、单引号、双引号和行尾注释；变量或命令展开、shell 操作符、重定向及未引号包裹的模式语法必须拒绝。所有导入器共用配置合并、冲突检查、原子写入和锁。`--dry-run` 复用同一解析器，报告新增、未变化、冲突和跳过项，不创建目录、配置、状态或锁文件；实际导入仍在锁内重新检查冲突。JSON 不输出变量值。
 
 ## 10. 实施阶段与验收
 
@@ -292,7 +302,7 @@ tests/
 
 ### M6：迁移、文档与发布准备
 
-- `import-fish`、安装文档、故障恢复文档和示例。
+- `import fish`、`import bash`、`import zsh`、安装文档、故障恢复文档和示例。
 - 三平台格式化、lint、测试和 release 构建。
 - 复核 crates.io 名称、发布元数据与许可后再决定是否发布；发布需单独授权。
 
@@ -302,6 +312,10 @@ tests/
 
 - `setup` 的自动/显式 shell 检测、首次安装、重复安装、已有配置保留、符号链接和非法标记块。
 - `setup --dry-run` 不创建配置目录、锁文件、启动文件或平台副作用。
+- `get` 的普通、脱敏、JSON、空值、缺失、多行和 reveal 精确输出；`exec` 的配置覆盖、陈旧键清理和子进程退出状态。
+- 导入 dry-run 与实际导入共用解析结果，且不创建目录、配置、状态或锁文件；JSON 不泄露变量值。
+- `list --fail-on-issues` 的退出状态与 JSON 状态一致。
+- `uninstall` 的 dry-run 零副作用、幂等、符号链接与已有内容保留、归属拒绝、部分失败重试和配置保留。
 - shell 安装成功而平台同步失败时，报告部分完成并可通过 `sync` 恢复。
 - 首次安装提示 `setup`，已有安装的集成漂移提示 `sync`。
 - 配置往返、原子写入失败、权限保留和并发互斥。
@@ -328,6 +342,6 @@ cargo build --release
 - `rust-toolchain.toml` 使用 `stable` 通道；初始化版本为 Rust `1.100.1`，即初始化时 rustup 提供的最新 stable，`rust-version` 记录该最低版本。
 - 使用 Rust 2024 edition，提交 `Cargo.lock` 以保证应用依赖可复现。
 - 优先使用标准库，避免为简单逻辑引入运行时或异步框架。
-- 预期候选包括 clap、serde、toml、thiserror、tempfile、directories 和 Windows 平台的 windows-sys；只有实际实现需要时才引入。
+- 实际依赖包括 clap、clap_complete、serde、serde_json、toml、thiserror、tempfile、directories、unicode-width 和 Windows 平台的 windows-sys；只有实际实现需要时才引入。
 - 每个依赖在引入时通过 `cargo add` 获取当时最新稳定兼容版本，不使用 `*` 或未经核实的版本号。
 - 升级 Rust 或依赖属于独立变更，需要重新运行受影响测试，不在功能改动中夹带批量升级。

@@ -26,6 +26,8 @@ pub trait Platform {
     fn get(&self, key: &str) -> Result<Option<String>>;
     fn set(&self, key: &str, value: &str) -> Result<()>;
     fn unset(&self, key: &str) -> Result<()>;
+    fn validate_uninstall(&self, paths: &Paths) -> Result<()>;
+    fn uninstall(&self, paths: &Paths) -> Result<()>;
     fn install(
         &self,
         config: &Config,
@@ -80,6 +82,18 @@ impl Platform for Unsupported {
     }
 
     fn unset(&self, _key: &str) -> Result<()> {
+        Err(Error::Message(
+            "this operating system is not supported".to_owned(),
+        ))
+    }
+
+    fn validate_uninstall(&self, _paths: &Paths) -> Result<()> {
+        Err(Error::Message(
+            "this operating system is not supported".to_owned(),
+        ))
+    }
+
+    fn uninstall(&self, _paths: &Paths) -> Result<()> {
         Err(Error::Message(
             "this operating system is not supported".to_owned(),
         ))

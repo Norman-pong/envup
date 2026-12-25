@@ -208,6 +208,9 @@ pub(crate) fn install_shell(
 fn plan_file(kind: ShellKind, path: &Path, existing: Option<String>) -> Result<(String, Change)> {
     match (kind, existing) {
         (ShellKind::Fish, None) => Ok((FISH_INTEGRATION.to_owned(), Change::Create)),
+        (ShellKind::Fish, Some(existing)) if existing.trim().is_empty() => {
+            Ok((FISH_INTEGRATION.to_owned(), Change::Update))
+        }
         (ShellKind::Fish, Some(existing)) if fish_integration_present(&existing) => {
             Ok((existing, Change::Unchanged))
         }
@@ -218,6 +221,209 @@ fn plan_file(kind: ShellKind, path: &Path, existing: Option<String>) -> Result<(
         (_, None) => Ok((managed_block(kind), Change::Create)),
         (_, Some(existing)) => merge_managed_block(kind, existing, path),
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ShellUninstall {
+    pub files: Vec<InstalledFile>,
+}
+
+impl ShellUninstall {
+    pub fn preview(&self) -> String {
+        self.render(false)
+    }
+
+    pub fn completed(&self) -> String {
+        self.render(true)
+    }
+
+    fn render(&self, completed: bool) -> String {
+        let mut output = String::new();
+        for file in &self.files {
+            let action = match (completed, file.change) {
+                (_, Change::Unchanged) => "no envup integration present at",
+                (true, _) => "removed envup integration from",
+                (false, _) => "Would remove envup integration from",
+            };
+            output.push_str(&format!(
+                "{}{} {}\n",
+                if completed { "✓ " } else { "" },
+                action,
+                file.path.display()
+            ));
+        }
+        output
+    }
+}
+
+enum RemovalAction {
+    Rewrite(String),
+    Delete,
+    Unchanged,
+}
+
+pub(crate) fn uninstall_shell(
+    context: &Context,
+    kind: ShellKind,
+    dry_run: bool,
+) -> Result<ShellUninstall> {
+    let fish_primary = config_home(context)
+        .join("fish")
+        .join("conf.d")
+        .join("envup.fish");
+    let mut paths = removal_target_paths(context, kind);
+    if kind == ShellKind::Fish {
+        paths.push(config_home(context).join("fish").join("config.fish"));
+    }
+
+    let mut plans = Vec::new();
+    for path in paths {
+        let existing = read_optional(&path)?;
+        let action = match existing {
+            Some(existing) => plan_removal(kind, &path, existing, path == fish_primary)?,
+            None => RemovalAction::Unchanged,
+        };
+        plans.push((path, action));
+    }
+
+    let mut written = Vec::new();
+    if !dry_run {
+        for (path, action) in &plans {
+            let result = match action {
+                RemovalAction::Rewrite(contents) => {
+                    write_preserving_symlink(path, contents.as_bytes())
+                }
+                RemovalAction::Delete => remove_integration_file(path),
+                RemovalAction::Unchanged => continue,
+            };
+            if let Err(error) = result {
+                if written.is_empty() {
+                    return Err(error);
+                }
+                let completed = written
+                    .iter()
+                    .map(|path: &PathBuf| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Error::Message(format!(
+                    "shell uninstall is incomplete; updated {completed}; {error}. Run `envup uninstall` to finish removal"
+                )));
+            }
+            written.push(path.clone());
+        }
+    }
+
+    Ok(ShellUninstall {
+        files: plans
+            .into_iter()
+            .map(|(path, action)| InstalledFile {
+                path,
+                change: match action {
+                    RemovalAction::Unchanged => Change::Unchanged,
+                    _ => Change::Update,
+                },
+            })
+            .collect(),
+    })
+}
+
+fn removal_target_paths(context: &Context, kind: ShellKind) -> Vec<PathBuf> {
+    if kind == ShellKind::Bash {
+        return [".bashrc", ".bash_profile", ".bash_login", ".profile"]
+            .into_iter()
+            .map(|name| context.home.join(name))
+            .collect();
+    }
+    target_paths(context, kind)
+}
+
+fn plan_removal(
+    kind: ShellKind,
+    path: &Path,
+    existing: String,
+    fish_primary: bool,
+) -> Result<RemovalAction> {
+    if kind == ShellKind::Fish {
+        let mut remaining = existing.clone();
+        let block_count = remaining.matches(FISH_INTEGRATION).count();
+        if block_count > 1 {
+            return Err(Error::Message(format!(
+                "refusing to remove an unrecognized Fish integration in {}",
+                path.display()
+            )));
+        }
+        if block_count == 1 {
+            remaining = remaining.replacen(FISH_INTEGRATION, "", 1);
+        }
+        if fish_managed_integration_present(&remaining) {
+            return Err(Error::Message(format!(
+                "refusing to remove unrecognized Fish integration {}",
+                path.display()
+            )));
+        }
+        let (remaining, legacy_removed) = remove_legacy_lines(kind, &remaining);
+        if block_count == 0 && !legacy_removed {
+            if existing.contains("envup") && fish_primary {
+                return Err(Error::Message(format!(
+                    "refusing to remove unrecognized Fish integration {}",
+                    path.display()
+                )));
+            }
+            return Ok(RemovalAction::Unchanged);
+        }
+        if fish_primary && remaining.trim().is_empty() {
+            return Ok(RemovalAction::Delete);
+        }
+        return Ok(RemovalAction::Rewrite(remaining));
+    }
+
+    let block = managed_block(kind);
+    let marked = existing.contains(BEGIN_MARKER) || existing.contains(END_MARKER);
+    let mut remaining = existing.clone();
+    let mut removed = false;
+    if marked {
+        if existing.matches(BEGIN_MARKER).count() != 1
+            || existing.matches(END_MARKER).count() != 1
+            || existing.matches(&block).count() != 1
+        {
+            return Err(Error::Message(format!(
+                "refusing to remove an unrecognized envup block in {}",
+                path.display()
+            )));
+        }
+        let start = remaining.find(&block).unwrap();
+        let mut prefix = remaining[..start].to_owned();
+        if prefix.ends_with("\n\n") {
+            prefix.pop();
+        }
+        remaining = format!("{prefix}{}", &remaining[start + block.len()..]);
+        removed = true;
+    }
+    let (remaining, legacy_removed) = remove_legacy_lines(kind, &remaining);
+    if removed || legacy_removed {
+        Ok(RemovalAction::Rewrite(remaining))
+    } else {
+        Ok(RemovalAction::Unchanged)
+    }
+}
+
+fn remove_legacy_lines(kind: ShellKind, contents: &str) -> (String, bool) {
+    let expected = match kind {
+        ShellKind::Fish => "envup init fish | source",
+        ShellKind::Bash => "eval \"$(envup init bash)\"",
+        ShellKind::Zsh => "eval \"$(envup init zsh)\"",
+        ShellKind::Powershell => "Invoke-Expression (envup init powershell | Out-String)",
+    };
+    let mut output = String::new();
+    let mut removed = false;
+    for segment in contents.split_inclusive('\n') {
+        if segment.trim() == expected {
+            removed = true;
+        } else {
+            output.push_str(segment);
+        }
+    }
+    (output, removed)
 }
 
 pub(crate) fn executable_is_on_path(context: &Context, executable: &Path) -> bool {
@@ -362,6 +568,13 @@ fn fish_integration_present(contents: &str) -> bool {
         .any(|line| line.trim() == "envup init fish | source")
 }
 
+fn fish_managed_integration_present(contents: &str) -> bool {
+    fish_integration_present(contents)
+        && contents
+            .lines()
+            .any(|line| line.trim() == "if command -sq envup")
+}
+
 fn managed_block(kind: ShellKind) -> String {
     match kind {
         ShellKind::Fish => FISH_INTEGRATION.to_owned(),
@@ -415,6 +628,19 @@ fn legacy_integration_present(kind: ShellKind, contents: &str) -> bool {
         ShellKind::Powershell => "Invoke-Expression (envup init powershell | Out-String)",
     };
     contents.lines().any(|line| line.trim() == expected)
+}
+
+fn remove_integration_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => write_preserving_symlink(path, b""),
+        Ok(_) => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io("cannot remove shell integration", path, error)),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io("cannot inspect shell integration", path, error)),
+    }
 }
 
 fn write_preserving_symlink(path: &Path, contents: &[u8]) -> Result<()> {
@@ -612,6 +838,165 @@ mod tests {
             std::fs::read_to_string(target)
                 .unwrap()
                 .contains(BEGIN_MARKER)
+        );
+    }
+
+    #[test]
+    fn uninstall_restores_bash_files_and_scans_all_login_candidates() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path());
+        let bashrc = directory.path().join(".bashrc");
+        let profile = directory.path().join(".profile");
+        std::fs::write(&bashrc, "export EXISTING=value").unwrap();
+        std::fs::write(&profile, "export PROFILE=value\n").unwrap();
+        install_shell(&context, ShellKind::Bash, false).unwrap();
+        std::fs::write(
+            directory.path().join(".bash_profile"),
+            "export LATER=value\n",
+        )
+        .unwrap();
+
+        uninstall_shell(&context, ShellKind::Bash, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&bashrc).unwrap(),
+            "export EXISTING=value\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&profile).unwrap(),
+            "export PROFILE=value\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join(".bash_profile")).unwrap(),
+            "export LATER=value\n"
+        );
+        uninstall_shell(&context, ShellKind::Bash, false).unwrap();
+    }
+
+    #[test]
+    fn uninstall_planning_errors_do_not_partially_rewrite_other_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path());
+        install_shell(&context, ShellKind::Bash, false).unwrap();
+        let bashrc = directory.path().join(".bashrc");
+        let before = std::fs::read_to_string(&bashrc).unwrap();
+        std::fs::write(directory.path().join(".profile"), BEGIN_MARKER).unwrap();
+
+        assert!(uninstall_shell(&context, ShellKind::Bash, false).is_err());
+        assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), before);
+    }
+
+    #[test]
+    fn fish_uninstall_removes_managed_and_legacy_integration_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path());
+        install_shell(&context, ShellKind::Fish, false).unwrap();
+        let startup = directory.path().join(".config/fish/config.fish");
+        std::fs::create_dir_all(startup.parent().unwrap()).unwrap();
+        std::fs::write(&startup, "set -gx CUSTOM value\nenvup init fish | source\n").unwrap();
+
+        uninstall_shell(&context, ShellKind::Fish, false).unwrap();
+        assert!(
+            !directory
+                .path()
+                .join(".config/fish/conf.d/envup.fish")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&startup).unwrap(),
+            "set -gx CUSTOM value\n"
+        );
+        uninstall_shell(&context, ShellKind::Fish, false).unwrap();
+    }
+
+    #[test]
+    fn fish_uninstall_rejects_reformatted_managed_blocks_without_writing() {
+        for contents in [
+            FISH_INTEGRATION.replace('\n', "\r\n"),
+            FISH_INTEGRATION.replace("    envup", "  envup"),
+            format!(
+                "{FISH_INTEGRATION}{}",
+                FISH_INTEGRATION.replace('\n', "\r\n")
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let context = Context::at(directory.path());
+            let path = directory.path().join(".config/fish/conf.d/envup.fish");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &contents).unwrap();
+
+            let error = uninstall_shell(&context, ShellKind::Fish, false).unwrap_err();
+            assert!(error.to_string().contains("unrecognized Fish integration"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn fish_uninstall_removes_a_standalone_legacy_integration() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path());
+        let path = directory.path().join(".config/fish/conf.d/envup.fish");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "envup init fish | source\n").unwrap();
+
+        uninstall_shell(&context, ShellKind::Fish, false).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_uninstall_preserves_dedicated_file_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path());
+        let target = directory.path().join("dotfiles-envup.fish");
+        let link = directory.path().join(".config/fish/conf.d/envup.fish");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&target, FISH_INTEGRATION).unwrap();
+        symlink(&target, &link).unwrap();
+
+        uninstall_shell(&context, ShellKind::Fish, false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+
+        install_shell(&context, ShellKind::Fish, false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), FISH_INTEGRATION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_preserves_startup_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path());
+        let target = directory.path().join("actual-zshrc");
+        let link = directory.path().join(".zshrc");
+        std::fs::write(&target, "export EXISTING=value\n").unwrap();
+        symlink(&target, &link).unwrap();
+        install_shell(&context, ShellKind::Zsh, false).unwrap();
+
+        uninstall_shell(&context, ShellKind::Zsh, false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "export EXISTING=value\n"
         );
     }
 

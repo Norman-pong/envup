@@ -3,8 +3,24 @@ use envup::cli::Cli;
 use envup::shell::ShellKind;
 
 fn public_commands() -> Vec<String> {
+    public_subcommands(&[])
+}
+
+fn import_commands() -> Vec<String> {
+    public_subcommands(&["import"])
+}
+
+fn public_subcommands(path: &[&str]) -> Vec<String> {
     let mut command = Cli::command();
     command.build();
+    for name in path {
+        let subcommand = command
+            .get_subcommands()
+            .find(|subcommand| subcommand.get_name() == *name)
+            .unwrap()
+            .clone();
+        command = subcommand;
+    }
     command
         .get_subcommands()
         .filter(|subcommand| !subcommand.is_hide_set())
@@ -27,7 +43,7 @@ fn shell_values() -> Vec<String> {
 
 #[cfg(unix)]
 mod unix {
-    use super::{public_commands, shell_values};
+    use super::{import_commands, public_commands, shell_values};
     use std::path::Path;
     use std::process::Command;
 
@@ -205,7 +221,7 @@ mod unix {
     #[test]
     fn fish_tab_completion_lists_only_matching_candidates() {
         let script = format!(
-            "{}\ncomplete -C 'envup '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import-fish --'\n",
+            "{}\ncomplete -C 'envup '\ncomplete -C 'envup import '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import fish --'\n",
             integration(ShellKind::Fish)
         );
         let Some(output) = completion_output("fish", ShellKind::Fish, &script) else {
@@ -218,12 +234,16 @@ mod unix {
         for candidate in public_commands() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
+        for candidate in import_commands() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
         for candidate in shell_values() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
         assert!(candidates.contains(&"--skip-path"), "{output}");
         assert!(!candidates.contains(&"init"), "{output}");
         assert!(!candidates.contains(&"__shell"), "{output}");
+        assert!(!candidates.contains(&"import-fish"), "{output}");
         assert!(!candidates.contains(&"Cargo.toml"), "{output}");
         assert_eq!(
             candidates
@@ -245,6 +265,10 @@ COMP_WORDS=(envup '')
 COMP_CWORD=1
 "$completion_function"
 printf '%s\n' "${COMPREPLY[@]}"
+COMP_WORDS=(envup import '')
+COMP_CWORD=2
+"$completion_function"
+printf '%s\n' "${COMPREPLY[@]}"
 COMP_WORDS=(envup setup --shell '')
 COMP_CWORD=3
 "$completion_function"
@@ -258,11 +282,15 @@ printf '%s\n' "${COMPREPLY[@]}"
         for candidate in public_commands() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
+        for candidate in import_commands() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
         for candidate in shell_values() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
         assert!(!candidates.contains(&"init"), "{output}");
         assert!(!candidates.contains(&"__shell"), "{output}");
+        assert!(!candidates.contains(&"import-fish"), "{output}");
     }
 
     #[test]
@@ -277,6 +305,9 @@ _describe() {
 }
 words=(envup '')
 CURRENT=2
+"${_comps[envup]}"
+words=(envup import '')
+CURRENT=3
 "${_comps[envup]}"
 words=(envup setup --shell '')
 CURRENT=4
@@ -294,15 +325,28 @@ CURRENT=3
             "{output}"
         );
         assert!(
-            output.contains("import-fish:Import a Fish environment file"),
+            output.contains("import:Import environment variables from a shell file"),
             "{output}"
         );
+        for candidate in import_commands() {
+            let described = format!("{candidate}:");
+            assert!(
+                output
+                    .lines()
+                    .any(|line| line == candidate || line.starts_with(&described)),
+                "{output}"
+            );
+        }
         for candidate in shell_values() {
             assert!(output.lines().any(|line| line == candidate), "{output}");
         }
         assert!(output.contains("--dry-run"), "{output}");
         assert!(
             !output.lines().any(|line| line.starts_with("init:")),
+            "{output}"
+        );
+        assert!(
+            !output.lines().any(|line| line.starts_with("import-fish:")),
             "{output}"
         );
     }
@@ -375,7 +419,7 @@ CURRENT=3
 }
 
 mod powershell_payload {
-    use super::{public_commands, shell_values};
+    use super::{import_commands, public_commands, shell_values};
     use std::process::{Command, Stdio};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -416,8 +460,9 @@ function Write-EnvupCompletion([string]$line) {
     }
 }
 Write-EnvupCompletion 'envup '
+Write-EnvupCompletion 'envup import '
 Write-EnvupCompletion 'envup setup --shell '
-Write-EnvupCompletion 'envup import-fish '
+Write-EnvupCompletion 'envup import fish '
 "#,
         );
         let output = Command::new(program)
@@ -438,12 +483,16 @@ Write-EnvupCompletion 'envup import-fish '
         for candidate in public_commands() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
+        for candidate in import_commands() {
+            assert!(candidates.contains(&candidate.as_str()), "{output}");
+        }
         for candidate in shell_values() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
         assert!(candidates.contains(&"--skip-path"), "{output}");
         assert!(!candidates.contains(&"init"), "{output}");
         assert!(!candidates.contains(&"__shell"), "{output}");
+        assert!(!candidates.contains(&"import-fish"), "{output}");
         assert_eq!(
             candidates
                 .iter()

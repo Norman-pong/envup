@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::error::ErrorKind;
@@ -18,7 +17,8 @@ use crate::shell::{self, ShellKind, ShellSnapshot};
     name = "envup",
     version,
     about = "Synchronize environment variables across shells and user sessions",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_help = "Typical workflow:\n  envup setup\n  envup set EDITOR nvim\n  envup list\n  envup sync"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -29,32 +29,73 @@ pub struct Cli {
 pub enum Command {
     #[command(about = "Set an environment variable")]
     Set {
+        #[arg(help = "Variable name")]
         key: String,
         #[arg(
             value_name = "VALUE",
             required_unless_present = "stdin",
-            allow_hyphen_values = true
+            allow_hyphen_values = true,
+            help = "Literal value to set"
         )]
         value: Option<String>,
-        #[arg(long, conflicts_with = "value")]
+        #[arg(
+            long,
+            conflicts_with = "value",
+            help = "Read one value from standard input"
+        )]
         stdin: bool,
     },
     #[command(about = "Remove an environment variable")]
-    Unset { key: String },
+    Unset {
+        #[arg(help = "Variable name")]
+        key: String,
+    },
+    #[command(about = "Print one managed environment variable")]
+    Get {
+        #[arg(help = "Variable name")]
+        key: String,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Print the exact value without masking or a trailing newline"
+        )]
+        reveal: bool,
+    },
+    #[command(
+        about = "Run a command with the managed environment",
+        after_help = "Example: envup exec -- python script.py"
+    )]
+    Exec {
+        #[arg(
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND",
+            help = "Command and arguments to execute"
+        )]
+        command: Vec<OsString>,
+    },
     #[command(about = "Show synchronization status")]
     List {
-        #[arg(long)]
+        #[arg(long, help = "Show only synchronization issues")]
         issues: bool,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+        #[arg(long, help = "Exit with status 3 when synchronization issues exist")]
+        fail_on_issues: bool,
     },
     #[command(about = "Install shell integration and synchronize platform integration")]
     Setup {
         #[arg(
             long,
             value_enum,
-            add = clap_complete::ArgValueCandidates::new(ShellKind::value_candidates)
+            add = clap_complete::ArgValueCandidates::new(ShellKind::value_candidates),
+            help = "Shell integration to install"
         )]
         shell: Option<ShellKind>,
-        #[arg(long)]
+        #[arg(long, help = "Preview changes without writing")]
         dry_run: bool,
     },
     #[command(about = "Apply persistent config to the platform session")]
@@ -70,13 +111,77 @@ pub enum Command {
         )]
         shell: ShellKind,
     },
-    #[command(about = "Import a Fish environment file")]
-    ImportFish {
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        path: PathBuf,
-        #[arg(long)]
-        skip_path: bool,
+    #[command(
+        about = "Import environment variables from a shell file",
+        arg_required_else_help = true
+    )]
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
     },
+    #[command(about = "Remove envup integration and managed session variables")]
+    Uninstall {
+        #[arg(
+            long,
+            value_enum,
+            add = clap_complete::ArgValueCandidates::new(ShellKind::value_candidates),
+            help = "Shell integration to remove"
+        )]
+        shell: Option<ShellKind>,
+        #[arg(long, help = "Preview changes without writing")]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImportCommand {
+    #[command(about = "Import literal set -gx KEY VALUE assignments from a Fish file")]
+    Fish {
+        #[arg(value_hint = clap::ValueHint::FilePath, help = "Fish environment file")]
+        path: PathBuf,
+        #[arg(long, help = "Skip standalone fish_add_path lines with warnings")]
+        skip_path: bool,
+        #[arg(long, help = "Preview the import without writing")]
+        dry_run: bool,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+    },
+    #[command(about = "Import literal export KEY=VALUE assignments from a Bash file")]
+    Bash {
+        #[arg(value_hint = clap::ValueHint::FilePath, help = "Bash environment file")]
+        path: PathBuf,
+        #[arg(long, help = "Preview the import without writing")]
+        dry_run: bool,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+    },
+    #[command(about = "Import literal export KEY=VALUE assignments from a Zsh file")]
+    Zsh {
+        #[arg(value_hint = clap::ValueHint::FilePath, help = "Zsh environment file")]
+        path: PathBuf,
+        #[arg(long, help = "Preview the import without writing")]
+        dry_run: bool,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+    },
+}
+
+impl Command {
+    fn json_output(&self) -> bool {
+        match self {
+            Self::Get { json, .. } | Self::List { json, .. } => *json,
+            Self::Import { command } => command.json_output(),
+            _ => false,
+        }
+    }
+}
+
+impl ImportCommand {
+    fn json_output(&self) -> bool {
+        match self {
+            Self::Fish { json, .. } | Self::Bash { json, .. } | Self::Zsh { json, .. } => *json,
+        }
+    }
 }
 
 pub fn completion(kind: ShellKind) -> Result<String> {
@@ -98,7 +203,7 @@ pub fn completion(kind: ShellKind) -> Result<String> {
     Ok(String::from_utf8(output).expect("clap completion output must be UTF-8"))
 }
 
-pub fn main_entry() -> ExitCode {
+pub fn main_entry() -> i32 {
     let args: Vec<OsString> = std::env::args_os().collect();
     if std::env::var_os("ENVUP_COMPLETE").is_some() {
         let current_dir = std::env::current_dir().ok();
@@ -106,7 +211,7 @@ pub fn main_entry() -> ExitCode {
             .var("ENVUP_COMPLETE")
             .try_complete(args.clone(), current_dir.as_deref())
         {
-            Ok(true) => return ExitCode::SUCCESS,
+            Ok(true) => return 0,
             Ok(false) => {}
             Err(error) => return report_clap_error(error),
         }
@@ -116,32 +221,34 @@ pub fn main_entry() -> ExitCode {
     };
     match first {
         "__shell" => match run_shell(&args[2..], false) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => 0,
             Err(error) => report_error(error),
         },
         "__shell-base64" => match run_shell(&args[2..], true) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => 0,
             Err(error) => report_error(error),
         },
         "__restore" => match run_restore() {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => 0,
             Err(error) => report_error(error),
         },
         _ => run_normal(args),
     }
 }
 
-fn run_normal(args: Vec<OsString>) -> ExitCode {
+fn run_normal(args: Vec<OsString>) -> i32 {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => return report_clap_error(error),
     };
+    let json = cli.command.json_output();
     match run_command(cli, false) {
         Ok(outcome) => {
             print!("{}", outcome.message);
-            ExitCode::SUCCESS
+            eprint!("{}", outcome.diagnostics);
+            outcome.exit_code.unwrap_or_default()
         }
-        Err(error) => report_error(error),
+        Err(error) => report_error_with_json(error, json),
     }
 }
 
@@ -203,6 +310,7 @@ fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
 
     let outcome = run_command(cli, true)?;
     eprint!("{}", outcome.message);
+    eprint!("{}", outcome.diagnostics);
     if let Some(snapshot) = outcome.shell {
         write_shell_payload(kind, &snapshot, base64_encoded);
     }
@@ -230,15 +338,31 @@ fn run_restore() -> Result<()> {
     app::restore(&store, platform.as_ref())
 }
 
-fn report_clap_error(error: clap::Error) -> ExitCode {
+fn report_clap_error(error: clap::Error) -> i32 {
     let code = error.exit_code();
     let _ = error.print();
-    ExitCode::from(code.clamp(0, 255) as u8)
+    code
 }
 
-fn report_error(error: Error) -> ExitCode {
+fn report_error_with_json(error: Error, json: bool) -> i32 {
+    if !json {
+        return report_error(error);
+    }
+    let output = serde_json::json!({
+        "schema": 1,
+        "ok": false,
+        "error": {
+            "code": error.code(),
+            "message": error.to_string(),
+        }
+    });
+    eprintln!("{output}");
+    1
+}
+
+fn report_error(error: Error) -> i32 {
     eprintln!("error: {error}");
-    ExitCode::FAILURE
+    1
 }
 
 #[cfg(test)]

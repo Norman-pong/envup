@@ -62,7 +62,9 @@ mod macos {
                 .env("ENVUP_CONFIG_DIR", &self.config)
                 .env("ENVUP_TEST_LOG", &self.log)
                 .env("ENVUP_TEST_STATE", &self.state)
-                .env("PATH", &self.path);
+                .env("PATH", &self.path)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("ZDOTDIR");
             command
         }
 
@@ -181,6 +183,83 @@ mod macos {
         let log = fs::read_to_string(&fixture.log).unwrap();
         assert_eq!(log.matches("bootout").count(), 2);
         assert!(fixture.state.exists());
+    }
+
+    #[test]
+    fn uninstall_retries_bootout_and_preserves_config() {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .args(["setup", "--shell", "fish"])
+            .assert()
+            .success();
+        fixture
+            .command()
+            .args(["set", "EDITOR", "nvim"])
+            .assert()
+            .success();
+        let config_before = fs::read(fixture.config.join("config.toml")).unwrap();
+
+        fixture
+            .command()
+            .env("ENVUP_TEST_MODE", "fail_bootout")
+            .args(["uninstall", "--shell", "fish"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("envup uninstall"));
+        assert!(fixture.plist().is_file());
+        assert!(fixture.config.join("state.toml").is_file());
+
+        fixture
+            .command()
+            .args(["uninstall", "--shell", "fish"])
+            .assert()
+            .success();
+        fixture
+            .command()
+            .args(["uninstall", "--shell", "fish"])
+            .assert()
+            .success();
+        assert!(!fixture.plist().exists());
+        assert!(!fixture.home.join(".config/fish/conf.d/envup.fish").exists());
+        assert!(!fixture.config.join("state.toml").exists());
+        assert_eq!(
+            fs::read(fixture.config.join("config.toml")).unwrap(),
+            config_before
+        );
+        let log = fs::read_to_string(&fixture.log).unwrap();
+        assert!(log.contains("unsetenv EDITOR"));
+        assert!(log.matches("bootout").count() >= 2);
+    }
+
+    #[test]
+    fn unmanaged_plist_blocks_uninstall_before_shell_changes() {
+        let fixture = Fixture::new();
+        fixture
+            .command()
+            .args(["setup", "--shell", "fish"])
+            .assert()
+            .success();
+        let integration = fixture.home.join(".config/fish/conf.d/envup.fish");
+        let before = fs::read(&integration).unwrap();
+        fs::write(fixture.plist(), "<plist></plist>").unwrap();
+
+        for args in [
+            &["uninstall", "--shell", "fish", "--dry-run"][..],
+            &["uninstall", "--shell", "fish"][..],
+        ] {
+            fixture
+                .command()
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("unmanaged LaunchAgent"));
+            assert_eq!(fs::read(&integration).unwrap(), before);
+            assert_eq!(
+                fs::read_to_string(fixture.plist()).unwrap(),
+                "<plist></plist>"
+            );
+        }
     }
 
     #[test]

@@ -64,6 +64,26 @@ impl Platform for Linux {
         }
     }
 
+    fn validate_uninstall(&self, _paths: &Paths) -> Result<()> {
+        Ok(())
+    }
+
+    fn uninstall(&self, paths: &Paths) -> Result<()> {
+        let path = paths.environment_file();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Message(format!(
+                    "cannot remove environment.d integration {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+        let output = run_output("systemctl", ["--user", "daemon-reload"], "reload generator")?;
+        ensure_success(&output, "systemctl", "reload generator")
+    }
+
     fn install(
         &self,
         config: &Config,

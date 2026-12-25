@@ -98,4 +98,63 @@ mod linux {
         let log = fs::read_to_string(log).unwrap();
         assert_eq!(log.matches("daemon-reload").count(), 2);
     }
+
+    #[test]
+    fn uninstall_retries_reload_after_environment_file_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let config = directory.path().join("config");
+        let bin = directory.path().join("bin");
+        let log = directory.path().join("systemctl.log");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let systemctl = bin.join("systemctl");
+        fs::write(
+            &systemctl,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ENVUP_TEST_LOG\"\nif [ \"$2\" = daemon-reload ] && [ \"$ENVUP_TEST_MODE\" = fail_reload ]; then\n    exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&systemctl).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&systemctl, permissions).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let command = || {
+            let mut command = Command::cargo_bin("envup").unwrap();
+            command
+                .env("HOME", &home)
+                .env("ENVUP_CONFIG_DIR", &config)
+                .env("ENVUP_TEST_LOG", &log)
+                .env("PATH", &path);
+            command
+        };
+
+        command().args(["set", "EDITOR", "nvim"]).assert().success();
+        let config_before = fs::read(config.join("config.toml")).unwrap();
+        command()
+            .env("ENVUP_TEST_MODE", "fail_reload")
+            .args(["uninstall", "--shell", "bash"])
+            .assert()
+            .failure();
+        assert!(
+            !directory
+                .path()
+                .join("environment.d/60-envup.conf")
+                .exists()
+        );
+        assert!(config.join("state.toml").is_file());
+
+        command()
+            .args(["uninstall", "--shell", "bash"])
+            .assert()
+            .success();
+        assert!(!config.join("state.toml").exists());
+        assert_eq!(fs::read(config.join("config.toml")).unwrap(), config_before);
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("--user unset-environment EDITOR"));
+        assert!(log.matches("daemon-reload").count() >= 3);
+    }
 }

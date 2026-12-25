@@ -18,6 +18,18 @@ pub fn display_value(config: &Config, key: &str) -> String {
     output
 }
 
+pub fn display_single_value(config: &Config, key: &str, value: &str) -> String {
+    if value.is_empty() {
+        return "<empty>".to_owned();
+    }
+    if is_sensitive(config, key, value) {
+        return mask_sensitive(value);
+    }
+    let mut output = String::new();
+    push_escaped(&mut output, value.chars());
+    output
+}
+
 fn mask_sensitive(value: &str) -> String {
     let length = value.chars().count();
     if length <= 8 {

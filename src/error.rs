@@ -13,6 +13,25 @@ pub enum Error {
     },
     #[error("{0}")]
     Message(String),
+    #[error("{message}")]
+    Coded { code: &'static str, message: String },
+}
+
+impl Error {
+    pub fn coded(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Io { .. } => "io_error",
+            Self::Message(_) => "operation_failed",
+            Self::Coded { code, .. } => code,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
