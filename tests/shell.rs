@@ -441,6 +441,18 @@ mod powershell_payload {
         })
     }
 
+    fn isolated_path() -> std::ffi::OsString {
+        let mut paths = vec![std::path::PathBuf::from(
+            std::path::Path::new(env!("CARGO_BIN_EXE_envup"))
+                .parent()
+                .unwrap(),
+        )];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::join_paths(paths).unwrap()
+    }
+
     #[test]
     fn tab_expansion_lists_public_commands_and_shells() {
         let Some(program) = program() else {
@@ -470,6 +482,7 @@ Write-EnvupCompletion 'envup import fish '
             .arg(script)
             .env("ENVUP_CONFIG_DIR", directory.path())
             .env("ENVUP_TEST_BINARY", env!("CARGO_BIN_EXE_envup"))
+            .env("PATH", isolated_path())
             .output()
             .unwrap();
         assert!(
@@ -536,21 +549,12 @@ if ($null -eq $actual) { exit 24 }
 "#,
         ) + empty_check
             + "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($actual))\n";
-        let mut paths = vec![std::path::PathBuf::from(
-            std::path::Path::new(env!("CARGO_BIN_EXE_envup"))
-                .parent()
-                .unwrap(),
-        )];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        let path = std::env::join_paths(paths).unwrap();
         let output = Command::new(program)
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(script)
             .env("ENVUP_CONFIG_DIR", &config_dir)
             .env("ENVUP_TEST_BINARY", env!("CARGO_BIN_EXE_envup"))
-            .env("PATH", path)
+            .env("PATH", isolated_path())
             .env_remove("EDITOR")
             .env_remove("EMPTY")
             .output()

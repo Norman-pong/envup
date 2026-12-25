@@ -374,7 +374,8 @@ mod tests {
         let output = completion(ShellKind::Powershell).unwrap();
         let executable = std::env::current_exe().unwrap();
         let executable = executable.to_str().unwrap();
-        assert!(output.contains(executable), "{output}");
+        let executable = executable.replace('\\', "\\\\");
+        assert!(output.contains(&executable), "{output}");
     }
 
     #[test]
