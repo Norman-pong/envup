@@ -282,10 +282,51 @@ function envup {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     if ($args.Count -gt 0 -and $args[0] -in @('set', 'unset', 'sync')) {
         $envupCommand = (Get-Command envup -CommandType Application).Source
-        if ($args[0] -eq 'set' -and $args.Count -eq 3 -and $null -ne $args[2] -and $args[2] -cne '--stdin' -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
-            $envupOutput = $args[2] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
-        } elseif ($args[0] -eq 'set' -and $args.Count -eq 4 -and $args[2] -ceq '--' -and $null -ne $args[3] -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
+        if ($args[0] -eq 'set' -and $args.Count -eq 4 -and $args[2] -ceq '--' -and $null -ne $args[3] -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
             $envupOutput = $args[3] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
+        } elseif ($args[0] -eq 'set' -and $args.Count -ge 2 -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$' -and -not ($args -ccontains '--stdin')) {
+            $envupSetArguments = @()
+            $envupValue = $null
+            $envupValueCount = 0
+            $envupLiteral = $false
+            $envupInvalid = $false
+            for ($envupIndex = 2; $envupIndex -lt $args.Count; $envupIndex++) {
+                $envupArgument = $args[$envupIndex]
+                if (-not $envupLiteral -and $envupArgument -ceq '--') {
+                    $envupLiteral = $true
+                } elseif (-not $envupLiteral -and $envupArgument -ceq '--note') {
+                    if ($envupIndex + 1 -ge $args.Count) {
+                        $envupInvalid = $true
+                        break
+                    }
+                    $envupNote = $args[$envupIndex + 1]
+                    if ($null -eq $envupNote) {
+                        $envupInvalid = $true
+                        break
+                    }
+                    if ($envupNote.Length -eq 0) {
+                        $envupSetArguments += '--note='
+                    } else {
+                        $envupSetArguments += @('--note', $envupNote)
+                    }
+                    $envupIndex++
+                } elseif (-not $envupLiteral -and $envupArgument -clike '--note=*') {
+                    $envupSetArguments += $envupArgument
+                } elseif ($null -eq $envupArgument) {
+                    $envupInvalid = $true
+                    break
+                } else {
+                    $envupValue = $envupArgument
+                    $envupValueCount++
+                }
+            }
+            if ($envupInvalid -or $envupValueCount -gt 1) {
+                $envupOutput = & $envupCommand __shell-base64 powershell @args
+            } elseif ($envupValueCount -eq 1) {
+                $envupOutput = $envupValue | & $envupCommand __shell-base64 powershell set $args[1] --stdin @envupSetArguments
+            } else {
+                $envupOutput = & $envupCommand __shell-base64 powershell set $args[1] @envupSetArguments
+            }
         } elseif ($args[0] -eq 'set' -and ($args -ccontains '--stdin') -and $MyInvocation.ExpectingInput) {
             $envupOutput = $input | & $envupCommand __shell-base64 powershell @args
         } else {

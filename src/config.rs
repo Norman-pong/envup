@@ -89,6 +89,8 @@ pub struct Config {
     pub variables: BTreeMap<String, String>,
     #[serde(default)]
     pub sensitive: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -97,6 +99,7 @@ impl Default for Config {
             version: FORMAT_VERSION,
             variables: BTreeMap::new(),
             sensitive: BTreeMap::new(),
+            notes: BTreeMap::new(),
         }
     }
 }
@@ -121,6 +124,17 @@ impl Config {
                     "sensitive display override references unmanaged variable {key}"
                 )));
             }
+        }
+
+        for (key, note) in &self.notes {
+            if !self.variables.contains_key(key) {
+                return Err(Error::Message(format!(
+                    "note references unmanaged variable {key}"
+                )));
+            }
+            validate_note(note).map_err(|_| {
+                Error::Message(format!("note for {key} cannot contain control characters"))
+            })?;
         }
 
         if cfg!(windows) {
@@ -171,6 +185,34 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn managed_keys(config: &Config, state: &State) -> BTreeSet<String> {
+    let mut keys = state.managed_keys.clone();
+    keys.extend(config.variables.keys().cloned());
+    keys
+}
+
+pub(crate) fn managed_keys_for_platform(
+    config: &Config,
+    state: &State,
+    case_insensitive: bool,
+) -> BTreeSet<String> {
+    let keys = managed_keys(config, state);
+    if !case_insensitive {
+        return keys;
+    }
+
+    let mut canonical = BTreeMap::new();
+    for key in keys {
+        let normalized = key.to_ascii_lowercase();
+        if config.variables.contains_key(&key) {
+            canonical.insert(normalized, key);
+        } else {
+            canonical.entry(normalized).or_insert(key);
+        }
+    }
+    canonical.into_values().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +329,15 @@ pub fn validate_value(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_note(note: &str) -> Result<()> {
+    if note.chars().any(char::is_control) {
+        return Err(Error::Message(
+            "notes cannot contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn write_derived(path: &Path, contents: &[u8], mode: u32) -> Result<bool> {
     match std::fs::read(path) {
         Ok(existing) if existing == contents => return Ok(false),
@@ -385,6 +436,10 @@ mod tests {
             .variables
             .insert("GREETING".to_owned(), "你好 🌍".to_owned());
         config.sensitive.insert("GREETING".to_owned(), false);
+        config.notes.insert(
+            "GREETING".to_owned(),
+            "Greeting shown in examples".to_owned(),
+        );
         store.save_config(&config).unwrap();
         assert_eq!(store.load_config().unwrap(), config);
     }
@@ -474,6 +529,24 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(root_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn notes_require_managed_keys_and_single_line_text() {
+        let mut config = Config::default();
+        config
+            .notes
+            .insert("MISSING".to_owned(), "orphan".to_owned());
+        assert!(config.validate().is_err());
+
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        config.notes.remove("MISSING");
+        config
+            .notes
+            .insert("EDITOR".to_owned(), "two\nlines".to_owned());
+        assert!(config.validate().is_err());
     }
 
     #[test]

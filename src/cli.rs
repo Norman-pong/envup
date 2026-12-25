@@ -7,7 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::env::EnvCompleter;
 
 use crate::app;
-use crate::config::{Config, State, Store};
+use crate::config::{Config, State, Store, managed_keys_for_platform};
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::shell::{self, ShellKind, ShellSnapshot};
@@ -33,7 +33,7 @@ pub enum Command {
         key: String,
         #[arg(
             value_name = "VALUE",
-            required_unless_present = "stdin",
+            required_unless_present_any = ["stdin", "note"],
             allow_hyphen_values = true,
             help = "Literal value to set"
         )]
@@ -44,6 +44,12 @@ pub enum Command {
             help = "Read one value from standard input"
         )]
         stdin: bool,
+        #[arg(
+            long,
+            value_name = "TEXT",
+            help = "Set a note; an empty note clears it"
+        )]
+        note: Option<String>,
     },
     #[command(about = "Remove an environment variable")]
     Unset {
@@ -119,6 +125,8 @@ pub enum Command {
         #[command(subcommand)]
         command: ImportCommand,
     },
+    #[command(about = "Export the authoritative config as TOML")]
+    Export,
     #[command(about = "Remove envup integration and managed session variables")]
     Uninstall {
         #[arg(
@@ -164,6 +172,19 @@ pub enum ImportCommand {
         #[arg(long, help = "Print a structured JSON result")]
         json: bool,
     },
+    #[command(about = "Import an envup TOML config; replaces the current config by default")]
+    Toml {
+        #[arg(value_hint = clap::ValueHint::FilePath, help = "envup TOML config")]
+        path: PathBuf,
+        #[arg(long, help = "Keep local entries absent from the imported config")]
+        merge: bool,
+        #[arg(long, requires = "merge", help = "Overwrite conflicts when merging")]
+        force: bool,
+        #[arg(long, help = "Preview the import without writing")]
+        dry_run: bool,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+    },
 }
 
 impl Command {
@@ -179,7 +200,10 @@ impl Command {
 impl ImportCommand {
     fn json_output(&self) -> bool {
         match self {
-            Self::Fish { json, .. } | Self::Bash { json, .. } | Self::Zsh { json, .. } => *json,
+            Self::Fish { json, .. }
+            | Self::Bash { json, .. }
+            | Self::Zsh { json, .. }
+            | Self::Toml { json, .. } => *json,
         }
     }
 }
@@ -293,7 +317,11 @@ fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
         let _lock = store.lock()?;
         let config = store.load_config()?;
         let state = store.load_state()?;
-        let snapshot = startup_snapshot(&config, &state);
+        let snapshot = startup_snapshot(
+            &config,
+            &state,
+            platform::native().keys_are_case_insensitive(),
+        );
         write_shell_payload(kind, &snapshot, base64_encoded);
         return Ok(());
     }
@@ -344,9 +372,8 @@ fn write_shell_payload(kind: ShellKind, snapshot: &ShellSnapshot, base64_encoded
     }
 }
 
-fn startup_snapshot(config: &Config, state: &State) -> ShellSnapshot {
-    let mut previous = state.managed_keys.clone();
-    previous.extend(config.variables.keys().cloned());
+fn startup_snapshot(config: &Config, state: &State, case_insensitive: bool) -> ShellSnapshot {
+    let previous = managed_keys_for_platform(config, state, case_insensitive);
     ShellSnapshot::new(config, &previous)
 }
 
@@ -452,6 +479,23 @@ mod tests {
     }
 
     #[test]
+    fn startup_snapshot_normalizes_platform_aliases() {
+        for (old, new) in [("Path", "PATH"), ("PATH", "Path")] {
+            let mut config = Config::default();
+            config.variables.insert(new.to_owned(), "value".to_owned());
+            let mut state = State::default();
+            state.managed_keys.insert(old.to_owned());
+
+            let snapshot = startup_snapshot(&config, &state, true);
+            assert_eq!(snapshot.values[new], "value");
+            assert!(snapshot.unset.is_empty(), "{old} -> {new}");
+
+            let snapshot = startup_snapshot(&config, &state, false);
+            assert!(snapshot.unset.contains(old));
+        }
+    }
+
+    #[test]
     fn set_accepts_stdin_and_hyphenated_values() {
         let cli = Cli::try_parse_from(["envup", "set", "API_TOKEN", "--stdin"]).unwrap();
         assert!(matches!(
@@ -461,6 +505,28 @@ mod tests {
                 stdin: true,
                 ..
             }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["envup", "set", "EDITOR", "--note", "Default editor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set {
+                value: None,
+                stdin: false,
+                note: Some(note),
+                ..
+            } if note == "Default editor"
+        ));
+
+        let cli = Cli::try_parse_from(["envup", "set", "EDITOR", "--note="]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set {
+                value: None,
+                note: Some(note),
+                ..
+            } if note.is_empty()
         ));
 
         let cli = Cli::try_parse_from(["envup", "set", "EDITOR", "--", "-nvim"]).unwrap();
@@ -477,6 +543,7 @@ mod tests {
     #[test]
     fn set_rejects_missing_values_and_conflicting_input() {
         assert!(Cli::try_parse_from(["envup", "set", "EDITOR"]).is_err());
+        assert!(Cli::try_parse_from(["envup", "set", "EDITOR", "--note"]).is_err());
         assert!(Cli::try_parse_from(["envup", "set", "EDITOR", "nvim", "--stdin"]).is_err());
     }
 }

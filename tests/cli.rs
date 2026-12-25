@@ -20,7 +20,10 @@ fn help_version_and_shell_init_are_available() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("envup 0.3.0"));
+        .stdout(predicate::str::contains(format!(
+            "envup {}",
+            env!("CARGO_PKG_VERSION")
+        )));
 
     for shell in ["fish", "bash", "zsh", "powershell", "pwsh"] {
         envup()
@@ -471,6 +474,150 @@ fn import_conflicts_do_not_replace_existing_values_or_echo_new_secrets() {
         .stderr(predicate::str::contains("replacement-secret").not());
     let config = fs::read_to_string(config_dir.join("config.toml")).unwrap();
     assert!(config.contains("first-example"));
+}
+
+#[test]
+fn toml_export_and_import_work_through_the_real_cli() {
+    let directory = tempfile::tempdir().unwrap();
+    let source_config = directory.path().join("source-config");
+    let target_config = directory.path().join("target-config");
+    fs::create_dir_all(&source_config).unwrap();
+    fs::write(
+        source_config.join("config.toml"),
+        "version = 1\n\n[variables]\nEDITOR = \"nvim\"\nLOCAL = \"keep\"\nAPI_TOKEN = \"example-token-value\"\n\n[sensitive]\nAPI_TOKEN = true\n\n[notes]\nEDITOR = \"Default editor\"\n",
+    )
+    .unwrap();
+
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &source_config)
+        .arg("export")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let exported: envup::config::Config =
+        toml::from_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    assert_eq!(exported.variables["API_TOKEN"], "example-token-value");
+    assert_eq!(exported.notes["EDITOR"], "Default editor");
+    let source = directory.path().join("backup.toml");
+    fs::write(&source, &output.stdout).unwrap();
+
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &target_config)
+        .args(["import", "toml", "--dry-run", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["mode"], "replace");
+    assert_eq!(json["added"], 3);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("example-token-value"));
+    assert!(!target_config.exists());
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &target_config)
+        .args(["import", "toml"])
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("3 added"));
+    let imported: envup::config::Config =
+        toml::from_str(&fs::read_to_string(target_config.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(imported, exported);
+    assert!(!target_config.join("state.toml").exists());
+
+    fs::write(
+        &source,
+        "version = 1\n\n[variables]\nEDITOR = \"zed\"\n\n[notes]\nEDITOR = \"Imported editor\"\n",
+    )
+    .unwrap();
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &target_config)
+        .args(["import", "toml", "--merge", "--dry-run", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["conflicts"][0]["key"], "EDITOR");
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &target_config)
+        .args(["import", "toml", "--merge", "--force"])
+        .arg(&source)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 changed"));
+    let merged: envup::config::Config =
+        toml::from_str(&fs::read_to_string(target_config.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(merged.variables["EDITOR"], "zed");
+    assert_eq!(merged.variables["LOCAL"], "keep");
+    assert_eq!(merged.notes["EDITOR"], "Imported editor");
+}
+
+#[test]
+fn invalid_toml_import_does_not_echo_values_or_create_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let target_config = directory.path().join("target-config");
+    let source = directory.path().join("invalid.toml");
+    fs::write(
+        &source,
+        "version = 1\n[variables]\nAPI_TOKEN = \"fiction-secret-do-not-echo\"\ninvalid =\n",
+    )
+    .unwrap();
+    envup()
+        .env("ENVUP_CONFIG_DIR", &target_config)
+        .args(["import", "toml", "--dry-run", "--json"])
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid_import_config"))
+        .stderr(predicate::str::contains("fiction-secret-do-not-echo").not());
+    assert!(!target_config.exists());
+}
+
+#[test]
+fn invalid_toml_types_do_not_echo_scalar_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let cases = [
+        ("version = 1\n[variables]\nAPI_TOKEN = 12345\n", "12345"),
+        (
+            "version = 1\n[variables]\nAPI_TOKEN = [\"fiction-array-secret\"]\n",
+            "fiction-array-secret",
+        ),
+        (
+            "version = 1\n[variables]\nAPI_TOKEN = \"fiction-value\"\n[sensitive]\nAPI_TOKEN = \"fiction-sensitive-secret\"\n",
+            "fiction-sensitive-secret",
+        ),
+        (
+            "version = 1\n[variables]\nAPI_TOKEN = \"fiction-value\"\n[notes]\nAPI_TOKEN = 67890\n",
+            "67890",
+        ),
+    ];
+
+    for (index, (contents, secret)) in cases.into_iter().enumerate() {
+        let source = directory.path().join(format!("invalid-{index}.toml"));
+        fs::write(&source, contents).unwrap();
+        for dry_run in [false, true] {
+            let target_config = directory.path().join(format!("target-{index}-{dry_run}"));
+            let mut command = envup();
+            command
+                .env("ENVUP_CONFIG_DIR", &target_config)
+                .args(["import", "toml", "--json"])
+                .arg(&source);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            let output = command.output().unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("invalid_import_config"), "{output:?}");
+            assert!(!stdout.contains(secret), "{output:?}");
+            assert!(!stderr.contains(secret), "{output:?}");
+            assert!(!target_config.exists(), "{output:?}");
+        }
+    }
 }
 
 #[test]

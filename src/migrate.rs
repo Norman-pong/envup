@@ -56,6 +56,28 @@ struct ImportPlan {
     conflicts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigImportMode {
+    Replace,
+    Merge,
+    MergeForce,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfigImportPreview {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub conflicts: Vec<String>,
+}
+
+pub fn export_config(config: &Config) -> Result<String> {
+    config.validate()?;
+    toml::to_string_pretty(config)
+        .map_err(|error| Error::Message(format!("cannot serialize config: {error}")))
+}
+
 pub fn import(path: &Path, store: &Store) -> Result<usize> {
     import_with_skip_path(path, store, false).map(|report| report.count)
 }
@@ -110,6 +132,167 @@ pub fn preview_import_shell(
         unchanged: plan.unchanged,
         conflicts: plan.conflicts,
     })
+}
+
+pub fn preview_import_config(
+    path: &Path,
+    store: &Store,
+    mode: ConfigImportMode,
+) -> Result<ConfigImportPreview> {
+    let imported = parse_config_file(path)?;
+    let current = store.load_config()?;
+    Ok(config_import_plan(&current, &imported, mode, cfg!(windows)))
+}
+
+pub fn import_config(
+    path: &Path,
+    store: &Store,
+    mode: ConfigImportMode,
+) -> Result<ConfigImportPreview> {
+    let imported = parse_config_file(path)?;
+    let _lock = store.lock()?;
+    let current = store.load_config()?;
+    let preview = config_import_plan(&current, &imported, mode, cfg!(windows));
+    if let Some(key) = preview.conflicts.first() {
+        return Err(Error::coded(
+            "import_conflict",
+            format!("import conflict for {key}; use --merge --force to overwrite it"),
+        ));
+    }
+    let updated = if mode == ConfigImportMode::Replace {
+        imported
+    } else {
+        merge_config(&current, &imported, cfg!(windows))
+    };
+    store.save_config(&updated)?;
+    Ok(preview)
+}
+
+fn parse_config_file(path: &Path) -> Result<Config> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|error| io("cannot read TOML config", path, error))?;
+    let config: Config = toml::from_str(&contents).map_err(|error| {
+        let location = error
+            .span()
+            .map(|span| format!(" at byte {}", span.start))
+            .unwrap_or_default();
+        Error::coded(
+            "invalid_import_config",
+            format!(
+                "invalid TOML config {}{location}; check the document syntax and schema",
+                path.display()
+            ),
+        )
+    })?;
+    config.validate().map_err(|error| {
+        Error::coded(
+            "invalid_import_config",
+            format!("invalid TOML config {}: {error}", path.display()),
+        )
+    })?;
+    Ok(config)
+}
+
+fn config_import_plan(
+    current: &Config,
+    imported: &Config,
+    mode: ConfigImportMode,
+    case_insensitive: bool,
+) -> ConfigImportPreview {
+    let mut preview = ConfigImportPreview::default();
+    for (key, value) in &imported.variables {
+        let Some(current_key) = existing_config_key(current, key, case_insensitive) else {
+            preview.added += 1;
+            continue;
+        };
+        let value_changed = current.variables[current_key] != *value;
+        let sensitive_changed = metadata_changed(
+            current.sensitive.get(current_key),
+            imported.sensitive.get(key),
+            mode == ConfigImportMode::Replace,
+        );
+        let note_changed = metadata_changed(
+            current.notes.get(current_key),
+            imported.notes.get(key),
+            mode == ConfigImportMode::Replace,
+        );
+        let metadata_conflict = |current: Option<&bool>, imported: Option<&bool>| {
+            mode == ConfigImportMode::Merge
+                && current.is_some()
+                && imported.is_some()
+                && current != imported
+        };
+        let sensitive_conflict = metadata_conflict(
+            current.sensitive.get(current_key),
+            imported.sensitive.get(key),
+        );
+        let note_conflict = mode == ConfigImportMode::Merge
+            && current.notes.contains_key(current_key)
+            && imported.notes.contains_key(key)
+            && current.notes.get(current_key) != imported.notes.get(key);
+        if (mode == ConfigImportMode::Merge && value_changed) || sensitive_conflict || note_conflict
+        {
+            preview.conflicts.push(key.clone());
+        } else if value_changed || sensitive_changed || note_changed {
+            preview.changed += 1;
+        } else {
+            preview.unchanged += 1;
+        }
+    }
+    if mode == ConfigImportMode::Replace {
+        preview.removed = current
+            .variables
+            .keys()
+            .filter(|key| existing_config_key(imported, key, case_insensitive).is_none())
+            .count();
+    }
+    preview
+}
+
+fn metadata_changed<T: PartialEq>(
+    current: Option<&T>,
+    imported: Option<&T>,
+    compare_absent: bool,
+) -> bool {
+    if compare_absent {
+        current != imported
+    } else {
+        imported.is_some() && current != imported
+    }
+}
+
+fn merge_config(current: &Config, imported: &Config, case_insensitive: bool) -> Config {
+    let mut merged = current.clone();
+    for (key, value) in &imported.variables {
+        let target = existing_config_key(current, key, case_insensitive).unwrap_or(key);
+        merged.variables.insert(target.to_owned(), value.clone());
+        if let Some(sensitive) = imported.sensitive.get(key) {
+            merged.sensitive.insert(target.to_owned(), *sensitive);
+        }
+        if let Some(note) = imported.notes.get(key) {
+            merged.notes.insert(target.to_owned(), note.clone());
+        }
+    }
+    merged
+}
+
+fn existing_config_key<'a>(
+    config: &'a Config,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<&'a str> {
+    if case_insensitive {
+        config
+            .variables
+            .keys()
+            .find(|candidate| candidate.eq_ignore_ascii_case(key))
+            .map(String::as_str)
+    } else {
+        config
+            .variables
+            .get_key_value(key)
+            .map(|(key, _)| key.as_str())
+    }
 }
 
 fn import_plan(
@@ -500,6 +683,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Paths as StorePaths;
 
     #[test]
     fn parses_generated_fish_assignments_without_executing_them() {
@@ -707,5 +891,138 @@ export LITERAL='$HOME $(touch nope) `touch nope`'
         let error = parse("set -gx API_TOKEN actual-secret\nrm -rf somewhere\n").unwrap_err();
         assert!(error.to_string().contains("line 2"));
         assert!(!error.to_string().contains("actual-secret"));
+    }
+
+    #[test]
+    fn toml_export_and_replace_preserve_config_without_touching_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(StorePaths::from_root(directory.path().join("config")));
+        let mut current = Config::default();
+        current
+            .variables
+            .insert("OLD".to_owned(), "remove-me".to_owned());
+        current
+            .variables
+            .insert("EDITOR".to_owned(), "vi".to_owned());
+        current
+            .notes
+            .insert("EDITOR".to_owned(), "local note".to_owned());
+        store.save_config(&current).unwrap();
+        let state = crate::config::State {
+            managed_keys: BTreeSet::from(["OLD".to_owned()]),
+            ..crate::config::State::default()
+        };
+        store.save_state(&state).unwrap();
+
+        let mut imported = Config::default();
+        imported
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        imported
+            .variables
+            .insert("MULTILINE".to_owned(), "first\nsecond 世界".to_owned());
+        imported.sensitive.insert("EDITOR".to_owned(), false);
+        imported
+            .notes
+            .insert("EDITOR".to_owned(), "Default editor".to_owned());
+        let exported = export_config(&imported).unwrap();
+        let decoded: Config = toml::from_str(&exported).unwrap();
+        assert_eq!(decoded, imported);
+        assert!(exported.contains("Default editor"));
+        let source = directory.path().join("import.toml");
+        std::fs::write(&source, exported).unwrap();
+
+        let preview = preview_import_config(&source, &store, ConfigImportMode::Replace).unwrap();
+        assert_eq!(preview.added, 1);
+        assert_eq!(preview.changed, 1);
+        assert_eq!(preview.removed, 1);
+        assert_eq!(store.load_config().unwrap(), current);
+        assert!(!store.paths().lock_file().exists());
+
+        import_config(&source, &store, ConfigImportMode::Replace).unwrap();
+        assert_eq!(store.load_config().unwrap(), imported);
+        assert_eq!(store.load_state().unwrap(), state);
+    }
+
+    #[test]
+    fn toml_merge_rejects_conflicts_and_force_preserves_local_only_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(StorePaths::from_root(directory.path()));
+        let mut current = Config::default();
+        current
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        current
+            .variables
+            .insert("LOCAL".to_owned(), "keep".to_owned());
+        current.sensitive.insert("EDITOR".to_owned(), false);
+        current
+            .notes
+            .insert("EDITOR".to_owned(), "local note".to_owned());
+        current
+            .notes
+            .insert("LOCAL".to_owned(), "keep this note".to_owned());
+        store.save_config(&current).unwrap();
+
+        let mut imported = Config::default();
+        imported
+            .variables
+            .insert("EDITOR".to_owned(), "zed".to_owned());
+        imported
+            .variables
+            .insert("NEW".to_owned(), "added".to_owned());
+        imported.sensitive.insert("EDITOR".to_owned(), true);
+        imported
+            .notes
+            .insert("EDITOR".to_owned(), "imported note".to_owned());
+        imported
+            .notes
+            .insert("NEW".to_owned(), "new note".to_owned());
+        let source = directory.path().join("import.toml");
+        std::fs::write(&source, export_config(&imported).unwrap()).unwrap();
+
+        let preview = preview_import_config(&source, &store, ConfigImportMode::Merge).unwrap();
+        assert_eq!(preview.conflicts, vec!["EDITOR"]);
+        assert!(import_config(&source, &store, ConfigImportMode::Merge).is_err());
+        assert_eq!(store.load_config().unwrap(), current);
+
+        let preview = preview_import_config(&source, &store, ConfigImportMode::MergeForce).unwrap();
+        assert_eq!(preview.added, 1);
+        assert_eq!(preview.changed, 1);
+        assert_eq!(preview.removed, 0);
+        assert!(preview.conflicts.is_empty());
+        import_config(&source, &store, ConfigImportMode::MergeForce).unwrap();
+        let merged = store.load_config().unwrap();
+        assert_eq!(merged.variables["EDITOR"], "zed");
+        assert_eq!(merged.variables["LOCAL"], "keep");
+        assert_eq!(merged.variables["NEW"], "added");
+        assert_eq!(merged.notes["EDITOR"], "imported note");
+        assert_eq!(merged.notes["LOCAL"], "keep this note");
+        assert!(merged.sensitive["EDITOR"]);
+    }
+
+    #[test]
+    fn toml_merge_uses_existing_case_insensitive_key_spelling() {
+        let mut current = Config::default();
+        current
+            .variables
+            .insert("Path".to_owned(), "old".to_owned());
+        current.notes.insert("Path".to_owned(), "local".to_owned());
+        let mut imported = Config::default();
+        imported
+            .variables
+            .insert("PATH".to_owned(), "new".to_owned());
+        imported
+            .notes
+            .insert("PATH".to_owned(), "imported".to_owned());
+
+        let preview = config_import_plan(&current, &imported, ConfigImportMode::MergeForce, true);
+        assert_eq!(preview.changed, 1);
+        assert!(preview.conflicts.is_empty());
+        let merged = merge_config(&current, &imported, true);
+        assert_eq!(merged.variables.len(), 1);
+        assert_eq!(merged.variables["Path"], "new");
+        assert_eq!(merged.notes["Path"], "imported");
+        assert!(!merged.variables.contains_key("PATH"));
     }
 }

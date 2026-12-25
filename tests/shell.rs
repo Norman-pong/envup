@@ -420,6 +420,8 @@ CURRENT=3
 
 mod powershell_payload {
     use super::{import_commands, public_commands, shell_values};
+    use std::fs;
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -451,6 +453,118 @@ mod powershell_payload {
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
         std::env::join_paths(paths).unwrap()
+    }
+
+    fn capture_command(directory: &Path) {
+        #[cfg(windows)]
+        fs::write(
+            directory.join("envup.cmd"),
+            "@echo off\r\n>>\"%ENVUP_CAPTURE_FILE%\" echo CALL %*\r\nfindstr /n \"^\" >>\"%ENVUP_CAPTURE_FILE%\" 2>nul\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = directory.join("envup");
+            fs::write(
+                &path,
+                "#!/bin/sh\n{\n    printf 'CALL'\n    printf ' %s' \"$@\"\n    printf '\\n'\n    sed -n l\n} >> \"$ENVUP_CAPTURE_FILE\"\nexit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn powershell_wrapper_preserves_note_and_value_arguments() {
+        let Some(program) = program() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        capture_command(directory.path());
+        let capture = directory.path().join("capture.txt");
+        fs::write(&capture, "").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(directory.path().to_path_buf())
+                .chain(std::env::split_paths(&isolated_path())),
+        )
+        .unwrap();
+        let script = String::from(
+            r#"$ErrorActionPreference = 'Stop'
+Invoke-Expression (& $env:ENVUP_TEST_BINARY init powershell | Out-String)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Clear-Content $env:ENVUP_CAPTURE_FILE
+envup set EDITOR --note=
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR --note ''
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR --note=Primary
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR --note Separate
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR '' --note EmptyValue
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR value --note=Inline
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR --note Before ''
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+envup set EDITOR --note
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+"#,
+        );
+        let output = Command::new(program)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(script)
+            .env("ENVUP_CONFIG_DIR", directory.path().join("config"))
+            .env("ENVUP_TEST_BINARY", env!("CARGO_BIN_EXE_envup"))
+            .env("ENVUP_CAPTURE_FILE", &capture)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let capture = fs::read_to_string(capture).unwrap().replace("\r\n", "\n");
+        let calls = capture.split("CALL").skip(1).collect::<Vec<_>>();
+        assert_eq!(calls.len(), 8, "{capture}");
+        for call in &calls[..4] {
+            assert!(!call.contains("--stdin"), "{capture}");
+        }
+        assert!(calls[0].contains("set EDITOR --note="), "{capture}");
+        assert!(calls[1].contains("set EDITOR --note="), "{capture}");
+        assert!(calls[2].contains("set EDITOR --note=Primary"), "{capture}");
+        assert!(calls[3].contains("set EDITOR --note Separate"), "{capture}");
+        assert!(
+            calls[4].contains("set EDITOR --stdin --note EmptyValue"),
+            "{capture}"
+        );
+        assert!(
+            calls[5].contains("set EDITOR --stdin --note=Inline"),
+            "{capture}"
+        );
+        assert!(calls[5].contains("value"), "{capture}");
+        assert!(
+            calls[6].contains("set EDITOR --stdin --note Before"),
+            "{capture}"
+        );
+        assert!(!calls[7].contains("--stdin"), "{capture}");
+        assert!(calls[7].contains("set EDITOR --note"), "{capture}");
+
+        #[cfg(windows)]
+        {
+            assert!(calls[4].contains("1:"), "{capture}");
+            assert!(calls[6].contains("1:"), "{capture}");
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(calls[4].contains("\n$"), "{capture}");
+            assert!(calls[6].contains("\n$"), "{capture}");
+        }
     }
 
     #[test]

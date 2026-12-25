@@ -1,13 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::cli::{Command, ImportCommand};
-use crate::config::{Config, State, Store, read_prefix, validate_key, validate_value};
+use crate::config::{
+    Config, State, Store, managed_keys_for_platform, read_prefix, validate_key, validate_note,
+    validate_value,
+};
 use crate::error::{Error, Result};
-use crate::migrate::ImportShell;
+use crate::migrate::{ConfigImportMode, ImportShell};
 use crate::platform::Platform;
 use crate::redact::display_value;
 use crate::setup::{self, Context};
@@ -49,20 +52,36 @@ pub fn execute(
     shell_assisted: bool,
 ) -> Result<Outcome> {
     match command {
-        Command::Set { key, value, stdin } => {
+        Command::Set {
+            key,
+            value,
+            stdin,
+            note,
+        } => {
             let value = match (value, stdin) {
                 (Some(_), true) => {
                     return Err(Error::Message(
                         "VALUE and --stdin cannot be used together".to_owned(),
                     ));
                 }
-                (Some(value), false) => value,
-                (None, true) => read_prefix(std::io::stdin().lock())?,
-                (None, false) => {
-                    return Err(Error::Message("set requires VALUE or --stdin".to_owned()));
-                }
+                (Some(value), false) => Some(value),
+                (None, true) => Some(read_prefix(std::io::stdin().lock())?),
+                (None, false) => None,
             };
-            set(&key, &value, store, platform, shell_assisted)
+            match (value, note) {
+                (Some(value), note) => set(
+                    &key,
+                    &value,
+                    note.as_deref(),
+                    store,
+                    platform,
+                    shell_assisted,
+                ),
+                (None, Some(note)) => set_note(&key, &note, store, platform),
+                (None, None) => Err(Error::Message(
+                    "set requires VALUE, --stdin, or --note".to_owned(),
+                )),
+            }
         }
         Command::Unset { key } => unset(&key, store, platform, shell_assisted),
         Command::Get { key, json, reveal } => get(
@@ -87,26 +106,50 @@ pub fn execute(
                 &completions,
             )))
         }
-        Command::Import { command } => {
-            let (shell, path, skip_path, dry_run, json) = match command {
-                ImportCommand::Fish {
-                    path,
-                    skip_path,
-                    dry_run,
-                    json,
-                } => (ImportShell::Fish, path, skip_path, dry_run, json),
-                ImportCommand::Bash {
-                    path,
-                    dry_run,
-                    json,
-                } => (ImportShell::Bash, path, false, dry_run, json),
-                ImportCommand::Zsh {
-                    path,
-                    dry_run,
-                    json,
-                } => (ImportShell::Zsh, path, false, dry_run, json),
-            };
-            import_environment(shell, &path, store, skip_path, dry_run, json)
+        Command::Import { command } => match command {
+            ImportCommand::Toml {
+                path,
+                merge,
+                force,
+                dry_run,
+                json,
+            } => {
+                let mode = match (merge, force) {
+                    (false, false) => ConfigImportMode::Replace,
+                    (true, false) => ConfigImportMode::Merge,
+                    (true, true) => ConfigImportMode::MergeForce,
+                    (false, true) => {
+                        return Err(Error::Message("--force requires --merge".to_owned()));
+                    }
+                };
+                import_toml(&path, store, mode, dry_run, json)
+            }
+            command => {
+                let (shell, path, skip_path, dry_run, json) = match command {
+                    ImportCommand::Fish {
+                        path,
+                        skip_path,
+                        dry_run,
+                        json,
+                    } => (ImportShell::Fish, path, skip_path, dry_run, json),
+                    ImportCommand::Bash {
+                        path,
+                        dry_run,
+                        json,
+                    } => (ImportShell::Bash, path, false, dry_run, json),
+                    ImportCommand::Zsh {
+                        path,
+                        dry_run,
+                        json,
+                    } => (ImportShell::Zsh, path, false, dry_run, json),
+                    ImportCommand::Toml { .. } => unreachable!(),
+                };
+                import_environment(shell, &path, store, skip_path, dry_run, json)
+            }
+        },
+        Command::Export => {
+            let config = store.load_config()?;
+            Ok(Outcome::plain(crate::migrate::export_config(&config)?))
         }
         Command::Uninstall { shell, dry_run } => uninstall(store, platform, shell, dry_run),
     }
@@ -142,6 +185,7 @@ fn get(
             "sensitive": sensitive,
             "empty": value.is_empty(),
             "revealed": reveal,
+            "note": config.notes.get(key),
         });
         return Ok(Outcome::plain(format!("{output}\n")));
     }
@@ -203,6 +247,88 @@ fn exit_status_code(status: std::process::ExitStatus) -> i32 {
 
 fn raw_exit_code(code: Option<i32>) -> i32 {
     code.unwrap_or(1)
+}
+
+fn import_toml(
+    path: &Path,
+    store: &Store,
+    mode: ConfigImportMode,
+    dry_run: bool,
+    json: bool,
+) -> Result<Outcome> {
+    let mode_name = match mode {
+        ConfigImportMode::Replace => "replace",
+        ConfigImportMode::Merge => "merge",
+        ConfigImportMode::MergeForce => "merge --force",
+    };
+    if dry_run {
+        let preview = crate::migrate::preview_import_config(path, store, mode)?;
+        let ok = preview.conflicts.is_empty();
+        let conflicts = preview
+            .conflicts
+            .iter()
+            .map(|key| serde_json::json!({"key": key, "code": "import_conflict"}))
+            .collect::<Vec<_>>();
+        if json {
+            let output = serde_json::json!({
+                "schema": 1,
+                "format": "toml",
+                "path": path.display().to_string(),
+                "mode": mode_name,
+                "dry_run": true,
+                "ok": ok,
+                "added": preview.added,
+                "changed": preview.changed,
+                "removed": preview.removed,
+                "unchanged": preview.unchanged,
+                "conflicts": conflicts,
+                "errors": if ok { serde_json::json!([]) } else { serde_json::json!(conflicts) },
+            });
+            let outcome = Outcome::plain(format!("{output}\n"));
+            return Ok(if ok {
+                outcome
+            } else {
+                outcome.with_exit_code(1)
+            });
+        }
+        let mut diagnostics = String::new();
+        for key in &preview.conflicts {
+            diagnostics.push_str(&format!(
+                "Conflict: {key}; use --merge --force to overwrite it.\n"
+            ));
+        }
+        let message = format!(
+            "Would import TOML config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; no files changed.\n",
+            preview.added, preview.changed, preview.removed, preview.unchanged
+        );
+        let outcome = Outcome::plain(message).with_diagnostics(diagnostics);
+        return Ok(if ok {
+            outcome
+        } else {
+            outcome.with_exit_code(1)
+        });
+    }
+
+    let report = crate::migrate::import_config(path, store, mode)?;
+    if json {
+        let output = serde_json::json!({
+            "schema": 1,
+            "format": "toml",
+            "path": path.display().to_string(),
+            "mode": mode_name,
+            "dry_run": false,
+            "ok": true,
+            "added": report.added,
+            "changed": report.changed,
+            "removed": report.removed,
+            "unchanged": report.unchanged,
+        });
+        return Ok(Outcome::plain(format!("{output}\n")));
+    }
+    Ok(Outcome::plain(format!(
+        "Imported TOML config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; run envup sync to apply it.\n",
+        report.added, report.changed, report.removed, report.unchanged
+    )))
 }
 
 fn import_environment(
@@ -337,7 +463,7 @@ fn uninstall_with_context(
         platform.validate_uninstall(store.paths())?;
         let config = store.load_config()?;
         let state = store.load_state()?;
-        let keys = managed_keys(&config, &state);
+        let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
         let removal = setup::uninstall_shell(context, kind, true)?;
         let key_list = keys.into_iter().collect::<Vec<_>>().join(", ");
         return Ok(Outcome::plain(format!(
@@ -358,7 +484,7 @@ fn uninstall_with_context(
     platform.validate_uninstall(store.paths())?;
     let config = store.load_config()?;
     let state = store.load_state()?;
-    let keys = managed_keys(&config, &state);
+    let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     let removal = setup::uninstall_shell(context, kind, false).map_err(|error| {
         Error::coded(
             "partial_failure",
@@ -497,12 +623,16 @@ fn setup_with_context(
 fn set(
     key: &str,
     value: &str,
+    note: Option<&str>,
     store: &Store,
     platform: &dyn Platform,
     shell_assisted: bool,
 ) -> Result<Outcome> {
     validate_key(key)?;
     validate_value(value)?;
+    if let Some(note) = note {
+        validate_note(note)?;
+    }
     let executable = executable()?;
     let _lock = store.lock()?;
     let mut config = store.load_config()?;
@@ -510,8 +640,11 @@ fn set(
     platform.preflight(store.paths())?;
     let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
     let recovering = state.dirty;
-    let previous = managed_keys(&config, &state);
+    let previous = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     config.variables.insert(key.to_owned(), value.to_owned());
+    if let Some(note) = note {
+        update_note(&mut config, &key, note);
+    }
     store.save_config(&config)?;
     let mut report = Report::default();
     report
@@ -559,6 +692,37 @@ fn set(
     ))
 }
 
+fn set_note(key: &str, note: &str, store: &Store, platform: &dyn Platform) -> Result<Outcome> {
+    validate_key(key)?;
+    validate_note(note)?;
+    let _lock = store.lock()?;
+    let mut config = store.load_config()?;
+    let key = config_key(&config, key, platform.keys_are_case_insensitive())
+        .ok_or_else(|| {
+            Error::coded(
+                "key_not_found",
+                format!("environment variable {key} is not managed"),
+            )
+        })?
+        .to_owned();
+    update_note(&mut config, &key, note);
+    store.save_config(&config)?;
+    let action = if note.is_empty() {
+        format!("{key} note cleared")
+    } else {
+        format!("{key} note updated")
+    };
+    Ok(Outcome::plain(format!("{action}\n")))
+}
+
+fn update_note(config: &mut Config, key: &str, note: &str) {
+    if note.is_empty() {
+        config.notes.remove(key);
+    } else {
+        config.notes.insert(key.to_owned(), note.to_owned());
+    }
+}
+
 fn unset(
     key: &str,
     store: &Store,
@@ -573,9 +737,10 @@ fn unset(
     platform.preflight(store.paths())?;
     let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
     let recovering = state.dirty;
-    let previous = managed_keys(&config, &state);
+    let previous = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     config.variables.remove(&key);
     config.sensitive.remove(&key);
+    config.notes.remove(&key);
     store.save_config(&config)?;
     let mut report = Report::default();
     report
@@ -644,7 +809,7 @@ fn sync_locked(
     let mut state = store.load_state()?;
     platform.preflight(store.paths())?;
     let recovering = state.dirty;
-    let previous = managed_keys(&config, &state);
+    let previous = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     let mut report = Report::default();
 
     for key in &previous {
@@ -813,34 +978,6 @@ fn canonical_key(config: &Config, state: &State, key: &str, case_insensitive: bo
     key.to_owned()
 }
 
-fn managed_keys(config: &Config, state: &State) -> BTreeSet<String> {
-    let mut keys = state.managed_keys.clone();
-    keys.extend(config.variables.keys().cloned());
-    keys
-}
-
-fn managed_keys_for_platform(
-    config: &Config,
-    state: &State,
-    case_insensitive: bool,
-) -> BTreeSet<String> {
-    let keys = managed_keys(config, state);
-    if !case_insensitive {
-        return keys;
-    }
-
-    let mut canonical = BTreeMap::new();
-    for key in keys {
-        let normalized = key.to_ascii_lowercase();
-        if config.variables.contains_key(&key) {
-            canonical.insert(normalized, key);
-        } else {
-            canonical.entry(normalized).or_insert(key);
-        }
-    }
-    canonical.into_values().collect()
-}
-
 fn executable() -> Result<std::path::PathBuf> {
     std::env::current_exe()
         .map_err(|error| Error::Message(format!("cannot locate envup executable: {error}")))
@@ -852,20 +989,24 @@ struct ListEntry {
     shell: String,
     session: String,
     note: String,
+    diagnostics: String,
     sensitive: bool,
     empty: bool,
     issue: bool,
 }
 
 impl ListEntry {
-    fn cells(&self) -> [String; 5] {
-        [
-            self.key.clone(),
-            self.value.clone(),
-            self.shell.clone(),
-            self.session.clone(),
-            self.note.clone(),
-        ]
+    fn cells(&self, show_status: bool) -> Vec<String> {
+        let mut cells = vec![self.key.clone(), self.value.clone()];
+        if show_status {
+            cells.push(self.shell.clone());
+            cells.push(self.session.clone());
+        }
+        cells.push(self.note.clone());
+        if show_status {
+            cells.push(self.diagnostics.clone());
+        }
+        cells
     }
 }
 
@@ -879,7 +1020,7 @@ fn list(
     let _lock = store.lock()?;
     let config = store.load_config()?;
     let state = store.load_state()?;
-    let keys = managed_keys(&config, &state);
+    let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     let executable = executable()?;
     let integration_issue = match platform.integration_status(&config, store.paths(), &executable) {
         Ok(issue) => issue,
@@ -903,22 +1044,23 @@ fn list(
         let issue = process_status != "ok" && process_status != "cleared"
             || session_status != "ok" && session_status != "cleared"
             || pending;
-        let mut note = String::new();
+        let mut diagnostics = String::new();
         if pending {
-            note.push_str("configuration changed; run sync");
+            diagnostics.push_str("configuration changed; run sync");
         }
         if let Err(error) = &session {
-            if !note.is_empty() {
-                note.push_str("; ");
+            if !diagnostics.is_empty() {
+                diagnostics.push_str("; ");
             }
-            note.push_str(&error.to_string());
+            diagnostics.push_str(&error.to_string());
         }
         entries.push(ListEntry {
             key: key.clone(),
             value: display_value(&config, key),
             shell: process_status.to_owned(),
             session: session_status.to_owned(),
-            note,
+            note: config.notes.get(key).cloned().unwrap_or_default(),
+            diagnostics,
             sensitive: crate::redact::is_sensitive(
                 &config,
                 key,
@@ -946,10 +1088,11 @@ fn list(
                     "empty": entry.empty,
                     "shell": entry.shell,
                     "session": entry.session,
-                    "notes": if entry.note.is_empty() {
+                    "note": entry.note,
+                    "notes": if entry.diagnostics.is_empty() {
                         serde_json::json!([])
                     } else {
-                        serde_json::json!([entry.note])
+                        serde_json::json!([entry.diagnostics])
                     },
                 })
             })
@@ -977,8 +1120,12 @@ fn list(
         output.push_str("No managed variables.\n");
     } else {
         if !entries.is_empty() {
-            let rows = entries.iter().map(ListEntry::cells).collect::<Vec<_>>();
-            output.push_str(&render_table(&rows));
+            let show_status = issues_only || has_issues;
+            let rows = entries
+                .iter()
+                .map(|entry| entry.cells(show_status))
+                .collect::<Vec<_>>();
+            output.push_str(&render_table(&rows, show_status));
         }
         if state.dirty {
             output.push_str("Recovery pending; run `envup sync`.\n");
@@ -1003,9 +1150,16 @@ fn list(
     })
 }
 
-fn render_table(rows: &[[String; 5]]) -> String {
-    let headers = ["KEY", "VALUE", "SHELL", "SESSION", "NOTE"];
-    let mut widths = headers.map(UnicodeWidthStr::width);
+fn render_table(rows: &[Vec<String>], show_status: bool) -> String {
+    let headers: &[&str] = if show_status {
+        &["KEY", "VALUE", "SHELL", "SESSION", "NOTE", "DETAIL"]
+    } else {
+        &["KEY", "VALUE", "NOTE"]
+    };
+    let mut widths = headers
+        .iter()
+        .map(|header| UnicodeWidthStr::width(*header))
+        .collect::<Vec<_>>();
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             widths[index] = widths[index].max(UnicodeWidthStr::width(cell.as_str()));
@@ -1013,18 +1167,21 @@ fn render_table(rows: &[[String; 5]]) -> String {
     }
 
     let mut output = String::new();
-    append_table_row(&mut output, &headers, &widths);
-    let separators = widths.map(|width| "-".repeat(width));
-    let separator_cells = separators.each_ref().map(String::as_str);
+    append_table_row(&mut output, headers, &widths);
+    let separators = widths
+        .iter()
+        .map(|width| "-".repeat(*width))
+        .collect::<Vec<_>>();
+    let separator_cells = separators.iter().map(String::as_str).collect::<Vec<_>>();
     append_table_row(&mut output, &separator_cells, &widths);
     for row in rows {
-        let cells = row.each_ref().map(String::as_str);
+        let cells = row.iter().map(String::as_str).collect::<Vec<_>>();
         append_table_row(&mut output, &cells, &widths);
     }
     output
 }
 
-fn append_table_row(output: &mut String, cells: &[&str; 5], widths: &[usize; 5]) {
+fn append_table_row(output: &mut String, cells: &[&str], widths: &[usize]) {
     let start = output.len();
     for (index, cell) in cells.iter().enumerate() {
         if index > 0 {
@@ -1075,6 +1232,17 @@ mod tests {
         fn fail(&self, operation: &str) {
             self.failures.lock().unwrap().insert(operation.to_owned());
         }
+
+        fn existing_key(&self, values: &BTreeMap<String, String>, key: &str) -> Option<String> {
+            if self.case_insensitive {
+                values
+                    .keys()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(key))
+                    .cloned()
+            } else {
+                values.get_key_value(key).map(|(key, _)| key.clone())
+            }
+        }
     }
 
     impl Platform for FakePlatform {
@@ -1095,17 +1263,20 @@ mod tests {
         }
 
         fn get(&self, key: &str) -> Result<Option<String>> {
-            Ok(self.values.lock().unwrap().get(key).cloned())
+            let values = self.values.lock().unwrap();
+            let key = self.existing_key(&values, key);
+            Ok(key.and_then(|key| values.get(&key).cloned()))
         }
 
         fn set(&self, key: &str, value: &str) -> Result<()> {
             if self.failures.lock().unwrap().contains("set") {
                 return Err(Error::Message("injected set failure".to_owned()));
             }
-            self.values
-                .lock()
-                .unwrap()
-                .insert(key.to_owned(), value.to_owned());
+            let mut values = self.values.lock().unwrap();
+            let key = self
+                .existing_key(&values, key)
+                .unwrap_or_else(|| key.to_owned());
+            values.insert(key, value.to_owned());
             Ok(())
         }
 
@@ -1113,7 +1284,10 @@ mod tests {
             if self.failures.lock().unwrap().contains("unset") {
                 return Err(Error::Message("injected unset failure".to_owned()));
             }
-            self.values.lock().unwrap().remove(key);
+            let mut values = self.values.lock().unwrap();
+            if let Some(key) = self.existing_key(&values, key) {
+                values.remove(&key);
+            }
             Ok(())
         }
 
@@ -1166,6 +1340,7 @@ mod tests {
             key: key.to_owned(),
             value: Some(value.to_owned()),
             stdin: false,
+            note: None,
         }
     }
 
@@ -1267,6 +1442,77 @@ mod tests {
                 .variables
                 .contains_key("EDITOR")
         );
+    }
+
+    #[test]
+    fn sync_after_toml_replace_clears_removed_platform_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        execute(set_command("OLD", "stale"), &store, &platform, true).unwrap();
+        let source = directory.path().join("import.toml");
+        std::fs::write(&source, "version = 1\n\n[variables]\nNEW = \"fresh\"\n").unwrap();
+        crate::migrate::import_config(&source, &store, crate::migrate::ConfigImportMode::Replace)
+            .unwrap();
+        execute(Command::Sync, &store, &platform, true).unwrap();
+        let values = platform.values.lock().unwrap();
+        assert!(!values.contains_key("OLD"));
+        assert_eq!(values["NEW"], "fresh");
+    }
+
+    #[test]
+    fn sync_after_toml_replace_preserves_case_insensitive_aliases() {
+        for (old, new) in [("Path", "PATH"), ("PATH", "Path")] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(Paths::from_root(directory.path().join("config")));
+            let platform = FakePlatform {
+                case_insensitive: true,
+                ..FakePlatform::default()
+            };
+            execute(set_command(old, "before"), &store, &platform, true).unwrap();
+            let source = directory.path().join("import.toml");
+            std::fs::write(
+                &source,
+                format!("version = 1\n\n[variables]\n{new} = \"after\"\n"),
+            )
+            .unwrap();
+            crate::migrate::import_config(
+                &source,
+                &store,
+                crate::migrate::ConfigImportMode::Replace,
+            )
+            .unwrap();
+
+            let listing = execute(
+                Command::List {
+                    issues: false,
+                    json: true,
+                    fail_on_issues: false,
+                },
+                &store,
+                &platform,
+                false,
+            )
+            .unwrap();
+            let listing: serde_json::Value = serde_json::from_str(&listing.message).unwrap();
+            assert_eq!(listing["variables"].as_array().unwrap().len(), 1);
+            assert_eq!(listing["variables"][0]["key"], new);
+
+            let outcome = execute(Command::Sync, &store, &platform, true).unwrap();
+
+            assert_eq!(
+                platform.get(new).unwrap().as_deref(),
+                Some("after"),
+                "{old} -> {new}"
+            );
+            let snapshot = outcome.shell.unwrap();
+            assert!(snapshot.unset.is_empty(), "{old} -> {new}");
+            assert_eq!(snapshot.values[new], "after");
+            assert_eq!(
+                store.load_state().unwrap().managed_keys,
+                BTreeSet::from([new.to_owned()])
+            );
+        }
     }
 
     #[test]
@@ -1394,6 +1640,104 @@ mod tests {
     }
 
     #[test]
+    fn notes_can_be_set_independently_preserved_and_cleared() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        execute(
+            Command::Set {
+                key: "EDITOR".to_owned(),
+                value: Some("nvim".to_owned()),
+                stdin: false,
+                note: Some("Default editor".to_owned()),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            store.load_config().unwrap().notes["EDITOR"],
+            "Default editor"
+        );
+
+        execute(set_command("EDITOR", "zed"), &store, &platform, true).unwrap();
+        assert_eq!(
+            store.load_config().unwrap().notes["EDITOR"],
+            "Default editor"
+        );
+        let installs_before_note = *platform.installs.lock().unwrap();
+        let outcome = execute(
+            Command::Set {
+                key: "EDITOR".to_owned(),
+                value: None,
+                stdin: false,
+                note: Some("Primary editor".to_owned()),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert_eq!(*platform.installs.lock().unwrap(), installs_before_note);
+        assert!(outcome.shell.is_none());
+        let config = store.load_config().unwrap();
+        assert_eq!(config.variables["EDITOR"], "zed");
+        assert_eq!(config.notes["EDITOR"], "Primary editor");
+
+        execute(
+            Command::Set {
+                key: "EDITOR".to_owned(),
+                value: None,
+                stdin: false,
+                note: Some(String::new()),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert!(store.load_config().unwrap().notes.is_empty());
+
+        execute(
+            Command::Set {
+                key: "EDITOR".to_owned(),
+                value: None,
+                stdin: false,
+                note: Some("remove on unset".to_owned()),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        execute(
+            Command::Unset {
+                key: "EDITOR".to_owned(),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        assert!(store.load_config().unwrap().notes.is_empty());
+
+        let missing = execute(
+            Command::Set {
+                key: "MISSING".to_owned(),
+                value: None,
+                stdin: false,
+                note: Some("note".to_owned()),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(missing.code(), "key_not_found");
+    }
+
+    #[test]
     fn preflight_failure_does_not_write_config() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(Paths::from_root(directory.path()));
@@ -1418,31 +1762,34 @@ mod tests {
     }
 
     #[test]
-    fn list_table_aligns_display_columns_and_underlines_header() {
+    fn list_table_aligns_display_columns_and_hides_healthy_status() {
         let rows = vec![
-            [
+            vec![
                 "A".to_owned(),
                 "编辑器".to_owned(),
                 "ok".to_owned(),
                 "ok".to_owned(),
+                "editor note".to_owned(),
                 String::new(),
             ],
-            [
+            vec![
                 "LONG_KEY".to_owned(),
                 "abcdefghijklmnopqrstuvwxyz123456…".to_owned(),
                 "different".to_owned(),
                 "unknown".to_owned(),
                 "note".to_owned(),
+                "detail".to_owned(),
             ],
-            [
+            vec![
                 "API_TOKEN".to_owned(),
                 "abcd****mnop".to_owned(),
                 "missing".to_owned(),
                 "ok".to_owned(),
                 String::new(),
+                String::new(),
             ],
         ];
-        let output = render_table(&rows);
+        let output = render_table(&rows, true);
         let lines = output.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 5);
         assert!(
@@ -1450,7 +1797,7 @@ mod tests {
                 .chars()
                 .all(|character| character == '-' || character == ' ')
         );
-        assert_eq!(lines[1].split("  ").count(), 5);
+        assert_eq!(lines[1].split("  ").count(), 6);
         assert!(!lines[2].ends_with(' '));
 
         let starts = |line: &str, cells: &[&str]| {
@@ -1468,15 +1815,90 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let header_starts = starts(lines[0], &["KEY", "VALUE", "SHELL", "SESSION", "NOTE"]);
+        let header_starts = starts(
+            lines[0],
+            &["KEY", "VALUE", "SHELL", "SESSION", "NOTE", "DETAIL"],
+        );
         for (index, row) in rows.iter().enumerate() {
-            let cells = row.each_ref().map(String::as_str);
-            let count = if row[4].is_empty() { 4 } else { 5 };
+            let cells = row.iter().map(String::as_str).collect::<Vec<_>>();
+            let count = if row[4].is_empty() {
+                4
+            } else if row[5].is_empty() {
+                5
+            } else {
+                6
+            };
             assert_eq!(
                 starts(lines[index + 2], &cells[..count]),
                 header_starts[..count]
             );
         }
+
+        let concise = vec![vec![
+            "EDITOR".to_owned(),
+            "nvim".to_owned(),
+            "Default editor".to_owned(),
+        ]];
+        let output = render_table(&concise, false);
+        assert!(output.starts_with("KEY     VALUE  NOTE\n"));
+        assert!(!output.contains("SHELL"));
+        assert!(!output.contains("SESSION"));
+    }
+
+    #[test]
+    fn list_hides_healthy_status_and_expands_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let platform = FakePlatform::default();
+        let path = std::env::var("PATH").unwrap();
+        execute(set_command("PATH", &path), &store, &platform, true).unwrap();
+        execute(
+            Command::Set {
+                key: "PATH".to_owned(),
+                value: None,
+                stdin: false,
+                note: Some("Executable lookup".to_owned()),
+            },
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        let outcome = execute(
+            Command::List {
+                issues: false,
+                json: false,
+                fail_on_issues: false,
+            },
+            &store,
+            &platform,
+            false,
+        )
+        .unwrap();
+        assert!(outcome.message.contains("Executable lookup"));
+        assert!(!outcome.message.contains("SHELL"));
+        assert!(!outcome.message.contains("SESSION"));
+
+        let mut config = store.load_config().unwrap();
+        config
+            .variables
+            .insert("PATH".to_owned(), format!("{path}:drift"));
+        store.save_config(&config).unwrap();
+        let outcome = execute(
+            Command::List {
+                issues: false,
+                json: false,
+                fail_on_issues: false,
+            },
+            &store,
+            &platform,
+            false,
+        )
+        .unwrap();
+        assert!(outcome.message.contains("SHELL"));
+        assert!(outcome.message.contains("SESSION"));
+        assert!(outcome.message.contains("DETAIL"));
+        assert!(outcome.message.contains("different"));
     }
 
     #[test]

@@ -14,6 +14,12 @@ Fish, Bash, Zsh, and PowerShell integrations update the current shell after succ
 
 ## Installation
 
+Install from Homebrew:
+
+```sh
+brew install norman-pong/tap/envup
+```
+
 Install from crates.io:
 
 ```sh
@@ -95,6 +101,7 @@ The integration delegates changes to the binary, checks its exit status, safely 
 ```bash
 envup setup
 envup set EDITOR nvim
+envup set EDITOR --note "Default editor"
 envup set EMPTY ""
 envup unset EDITOR
 envup get EDITOR
@@ -102,6 +109,8 @@ envup get API_TOKEN
 envup exec -- python script.py
 envup list
 envup list --issues --fail-on-issues
+envup export > backup.toml
+envup import toml backup.toml --dry-run
 envup sync
 ```
 
@@ -113,13 +122,15 @@ envup get API_TOKEN --reveal | some-command --read-token-stdin
 ```
 
 - `setup` installs shell integration and performs the initial platform synchronization; `--dry-run` only previews the changes.
-- `set` writes the desired value and applies it to the current platform session.
-- `unset` is idempotent and removes the variable from the config, shell, and platform session.
+- `set` writes the desired value and applies it to the current platform session. `--note TEXT` attaches a user note without changing value masking. Updating a value without `--note` preserves its note. `set KEY --note TEXT` changes only the note of an existing managed key, and `--note=` clears it, including through Windows PowerShell 5.1 argument passing. Notes contain no control characters.
+- `unset` is idempotent and removes the variable, its display override, and its note from the config, shell, and platform session.
 - `get KEY` reads the authoritative config. Sensitive values remain masked, empty values display as `<empty>`, and missing keys fail. `--reveal` prints the exact value without escaping or a trailing newline; `--json` returns a versioned structured result and remains masked unless `--reveal` is also explicit.
 - `exec -- COMMAND [ARGS...]` runs a child process with authoritative managed values overlaid on its environment and stale managed keys removed. It does not modify the parent shell, config, state, or platform session, and returns the child's exit status.
-- `list` compares the desired config with the inherited shell environment and platform session. Its columns align by terminal display width and the header has a separator line. Sensitive values longer than eight characters show only the first and last four characters around a fixed `****` mask; shorter sensitive values remain fully masked. `--json` emits versioned JSON, and `--fail-on-issues` returns status 3 when issues exist.
-- `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations. Use it after editing `config.toml` or when `list --issues` reports drift.
+- `list` compares the desired config with the inherited shell environment and platform session. The default table shows only `KEY`, `VALUE`, and the user `NOTE`; synchronization columns and diagnostics appear when issues exist or `--issues` is requested. Sensitive values longer than eight characters show only the first and last four characters around a fixed `****` mask; shorter sensitive values remain fully masked. `--json` always includes full target statuses and emits versioned JSON, and `--fail-on-issues` returns status 3 when issues exist.
+- `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations. Use it after editing `config.toml`, importing TOML, or when `list --issues` reports drift.
 - `init SHELL` is an advanced command that prints shell integration without modifying startup files.
+- `export` writes the complete authoritative config as TOML to standard output. It includes exact values, sensitive-display overrides, and notes, but excludes `state.toml`.
+- `import toml PATH` replaces the authoritative config by default. `--merge` preserves local-only entries and rejects conflicts; `--merge --force` overwrites conflicting entries while preserving local-only entries. `--dry-run` reports changes without writing, and `--json` emits a structured plan or result without variable values.
 - `import SHELL PATH` imports supported literal assignments for `fish`, `bash`, or `zsh` without sourcing or executing the file. `--dry-run` previews the same parse and conflict checks without creating config, state, directories, or lock files; `--json` emits a structured plan or result.
 - `uninstall` removes envup-owned shell and platform integration and clears managed platform-session variables while preserving `config.toml`. Use `--dry-run` to preview. Restart the terminal afterward; running `sync` later reinstalls the preserved config.
 
@@ -138,11 +149,27 @@ API_TOKEN = "replace-with-a-real-value"
 
 [sensitive]
 API_TOKEN = true
+
+[notes]
+EDITOR = "Default editor"
 ```
 
-The config directory and files are private to the current user on Unix. `state.toml` tracks managed keys and recovery state, not variable values. Shell and platform files are derived from `config.toml`; do not treat them as additional configuration sources.
+The config directory and files are private to the current user on Unix. `state.toml` tracks managed keys and recovery state, not variable values. `[notes]` stores optional user annotations and must reference managed keys; it is metadata, not another variable store. Shell and platform files are derived from `config.toml`; do not treat them as additional configuration sources.
 
 Variable names must match `[A-Za-z_][A-Za-z0-9_]*`. Empty strings are valid values and differ from unset variables. NUL is rejected.
+
+## Backing up and restoring TOML
+
+```bash
+envup export > backup.toml
+envup import toml backup.toml --dry-run
+envup import toml backup.toml
+envup sync
+```
+
+Export contains exact variable values, including secrets. Protect the output and any redirected file as sensitive material; export intentionally does not mask values. TOML dry-run output and errors do not include variable values.
+
+The default import mode replaces `variables`, `sensitive`, and `notes` as one config while preserving recovery state. The following `sync` removes managed keys absent from the imported config. To retain local-only entries, use `envup import toml --merge PATH`; conflicting values or explicitly provided metadata reject the whole import. Add `--force` to overwrite those conflicts with imported entries. Import changes only `config.toml`; it does not immediately modify the current shell or platform session.
 
 ## Migrating from shell files
 
@@ -159,7 +186,7 @@ For Bash or Zsh, use `envup import bash PATH` or `envup import zsh PATH`. These 
 
 ## Automation and AI agents
 
-Use `get --json`, `list --json`, and `import ... --dry-run --json` instead of parsing tables or human diagnostics. JSON schemas are versioned, sensitive values remain masked by default, and failures include stable codes such as `key_not_found`, `import_conflict`, `unsupported_import_line`, and `partial_failure`.
+Use `get --json`, `list --json`, and `import ... --dry-run --json` instead of parsing tables or human diagnostics. JSON schemas are versioned, sensitive values remain masked by default, and failures include stable codes such as `key_not_found`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`. `export` is the explicit exception to masking because it produces a complete restorable backup.
 
 Prefer `envup exec -- program` when a program needs managed secrets through its environment. This avoids printing secrets into agent transcripts. Use `envup get KEY --reveal | program` only when the consumer requires the value through standard input. Do not use `echo` to inspect secrets, and do not request `--reveal` unless the task explicitly requires it.
 
