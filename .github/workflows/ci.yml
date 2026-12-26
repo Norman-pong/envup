@@ -46,7 +46,7 @@ jobs:
       - name: Validate public skill discovery
         shell: bash
         run: |
-          output="$(npx --yes skills@1.12.1 add . --list --no-telemetry --no-config)"
+          output="$(NO_COLOR=1 npx --yes skills@1.12.1 add . --list --no-telemetry --no-config)"
           printf '%s\n' "$output"
           grep -F 'Found 1 skill' <<<"$output"
           grep -F 'envup' <<<"$output"
