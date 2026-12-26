@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-14
             artifact: envup-macos-aarch64
             binary: target/release/envup
           - os: ubuntu-22.04
@@ -22,6 +22,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
