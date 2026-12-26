@@ -300,7 +300,7 @@ COMP_CWORD=3
 printf '%s\n' "${COMPREPLY[@]}"
 COMP_WORDS=(envup get ENVUP_GET_E)
 COMP_CWORD=2
-"$completion_function"
+"$completion_function" envup ENVUP_GET_E get
 printf '%s\n' "${COMPREPLY[@]}"
 "#,
         ) else {
