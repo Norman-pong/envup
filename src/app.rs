@@ -91,6 +91,7 @@ pub fn execute(
             reveal,
             platform.keys_are_case_insensitive(),
         ),
+        Command::Status { key, json } => status(store, platform, key, json),
         Command::Exec { command } => exec(store, command, platform.keys_are_case_insensitive()),
         Command::List {
             issues,
@@ -987,6 +988,16 @@ fn executable() -> Result<std::path::PathBuf> {
         .map_err(|error| Error::Message(format!("cannot locate envup executable: {error}")))
 }
 
+struct StatusEntry {
+    key: String,
+    config_present: bool,
+    process: &'static str,
+    session: &'static str,
+    session_error: Option<String>,
+    pending: bool,
+    issue: bool,
+}
+
 struct ListEntry {
     key: String,
     value: String,
@@ -1014,6 +1025,160 @@ impl ListEntry {
     }
 }
 
+fn status_entry(
+    config: &Config,
+    state: &State,
+    platform: &dyn Platform,
+    key: String,
+) -> StatusEntry {
+    let desired = config.variables.get(&key);
+    let process = std::env::var_os(&key);
+    let process_status = match_status(desired.map(String::as_str), process.as_deref());
+    let (session_status, session_error) = match platform.get(&key) {
+        Ok(actual) => (
+            match_status(
+                desired.map(String::as_str),
+                actual.as_deref().map(OsStr::new),
+            ),
+            None,
+        ),
+        Err(error) => ("unknown", Some(error.to_string())),
+    };
+    let config_present = desired.is_some();
+    let state_managed = if platform.keys_are_case_insensitive() {
+        state
+            .managed_keys
+            .iter()
+            .any(|managed| managed.eq_ignore_ascii_case(&key))
+    } else {
+        state.managed_keys.contains(&key)
+    };
+    let pending = state_managed != config_present;
+    let issue = process_status != "ok" && process_status != "cleared"
+        || session_status != "ok" && session_status != "cleared"
+        || pending;
+    StatusEntry {
+        key,
+        config_present,
+        process: process_status,
+        session: session_status,
+        session_error,
+        pending,
+        issue,
+    }
+}
+
+fn status(
+    store: &Store,
+    platform: &dyn Platform,
+    key: Option<String>,
+    json: bool,
+) -> Result<Outcome> {
+    if let Some(key) = key.as_deref() {
+        validate_key(key)?;
+    }
+    let (mut config, mut state, mut lock) = store.read_snapshot()?;
+    loop {
+        let outcome = status_snapshot(store, platform, key.as_deref(), json, &config, &state)?;
+        if lock.is_some() || !store.lock_exists()? {
+            return Ok(outcome);
+        }
+        (config, state, lock) = store.read_snapshot()?;
+    }
+}
+
+fn status_snapshot(
+    store: &Store,
+    platform: &dyn Platform,
+    key: Option<&str>,
+    json: bool,
+    config: &Config,
+    state: &State,
+) -> Result<Outcome> {
+    let mut keys = managed_keys_for_platform(config, state, platform.keys_are_case_insensitive());
+    if let Some(key) = key {
+        let key = if platform.keys_are_case_insensitive() {
+            keys.iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(key))
+                .cloned()
+                .unwrap_or_else(|| key.to_owned())
+        } else {
+            key.to_owned()
+        };
+        keys = BTreeSet::from([key]);
+    }
+
+    let executable = executable()?;
+    let integration_ok = match platform.integration_status(config, store.paths(), &executable) {
+        Ok(issue) => issue.is_none(),
+        Err(_) => false,
+    };
+    let entries: Vec<StatusEntry> = keys
+        .into_iter()
+        .map(|key| status_entry(config, state, platform, key))
+        .collect();
+    let issues = state.dirty || !integration_ok || entries.iter().any(|entry| entry.issue);
+
+    if json {
+        let variables = entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "key": entry.key,
+                    "config": if entry.config_present { "present" } else { "absent" },
+                    "process": entry.process,
+                    "session": entry.session,
+                    "pending": entry.pending,
+                    "issue": entry.issue,
+                })
+            })
+            .collect::<Vec<_>>();
+        let output = serde_json::json!({
+            "schema": 1,
+            "platform": platform.name(),
+            "issues": issues,
+            "recovery_pending": state.dirty,
+            "integration": {
+                "ok": integration_ok,
+            },
+            "variables": variables,
+        });
+        return Ok(Outcome::plain(format!("{output}\n")));
+    }
+
+    let mut output = format!(
+        "Integration: {}\nRecovery pending: {}\n",
+        if integration_ok { "ok" } else { "issue" },
+        if state.dirty { "yes" } else { "no" },
+    );
+    if entries.is_empty() {
+        output.push_str("No managed variables.\n");
+    } else {
+        let rows = entries
+            .iter()
+            .map(|entry| {
+                vec![
+                    entry.key.clone(),
+                    if entry.config_present {
+                        "present"
+                    } else {
+                        "absent"
+                    }
+                    .to_owned(),
+                    entry.process.to_owned(),
+                    entry.session.to_owned(),
+                    entry.pending.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        output.push_str(&render_table(
+            &rows,
+            &["KEY", "CONFIG", "PROCESS", "SESSION", "PENDING"],
+        ));
+    }
+    Ok(Outcome::plain(output))
+}
+
 fn list(
     store: &Store,
     platform: &dyn Platform,
@@ -1034,35 +1199,22 @@ fn list(
     let mut entries = Vec::new();
     for key in &keys {
         let desired = config.variables.get(key);
-        let process = std::env::var_os(key);
-        let process_status = match_status(desired.map(String::as_str), process.as_deref());
-        let session = platform.get(key);
-        let session_status = match &session {
-            Ok(actual) => match_status(
-                desired.map(String::as_str),
-                actual.as_deref().map(OsStr::new),
-            ),
-            Err(_) => "unknown",
-        };
-        let pending = state.managed_keys.contains(key) != desired.is_some();
-        let issue = process_status != "ok" && process_status != "cleared"
-            || session_status != "ok" && session_status != "cleared"
-            || pending;
+        let status = status_entry(&config, &state, platform, key.clone());
         let mut diagnostics = String::new();
-        if pending {
+        if status.pending {
             diagnostics.push_str("configuration changed; run sync");
         }
-        if let Err(error) = &session {
+        if let Some(error) = &status.session_error {
             if !diagnostics.is_empty() {
                 diagnostics.push_str("; ");
             }
-            diagnostics.push_str(&error.to_string());
+            diagnostics.push_str(error);
         }
         entries.push(ListEntry {
             key: key.clone(),
             value: display_value(&config, key),
-            shell: process_status.to_owned(),
-            session: session_status.to_owned(),
+            shell: status.process.to_owned(),
+            session: status.session.to_owned(),
             note: config.notes.get(key).cloned().unwrap_or_default(),
             diagnostics,
             sensitive: crate::redact::is_sensitive(
@@ -1071,7 +1223,7 @@ fn list(
                 desired.map_or("", String::as_str),
             ),
             empty: desired.is_some_and(String::is_empty),
-            issue,
+            issue: status.issue,
         });
     }
 
@@ -1129,7 +1281,12 @@ fn list(
                 .iter()
                 .map(|entry| entry.cells(show_status))
                 .collect::<Vec<_>>();
-            output.push_str(&render_table(&rows, show_status));
+            let headers: &[&str] = if show_status {
+                &["KEY", "VALUE", "SHELL", "SESSION", "NOTE", "DETAIL"]
+            } else {
+                &["KEY", "VALUE", "NOTE"]
+            };
+            output.push_str(&render_table(&rows, headers));
         }
         if state.dirty {
             output.push_str("Recovery pending; run `envup sync`.\n");
@@ -1154,12 +1311,7 @@ fn list(
     })
 }
 
-fn render_table(rows: &[Vec<String>], show_status: bool) -> String {
-    let headers: &[&str] = if show_status {
-        &["KEY", "VALUE", "SHELL", "SESSION", "NOTE", "DETAIL"]
-    } else {
-        &["KEY", "VALUE", "NOTE"]
-    };
+fn render_table(rows: &[Vec<String>], headers: &[&str]) -> String {
     let mut widths = headers
         .iter()
         .map(|header| UnicodeWidthStr::width(*header))
@@ -1225,6 +1377,7 @@ mod tests {
     struct FakePlatform {
         values: Mutex<BTreeMap<String, String>>,
         failures: Mutex<BTreeSet<String>>,
+        get_pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         installs: Mutex<usize>,
         recovery_attempts: Mutex<Vec<bool>>,
         uninstalls: Mutex<usize>,
@@ -1267,6 +1420,14 @@ mod tests {
         }
 
         fn get(&self, key: &str) -> Result<Option<String>> {
+            let pause = self.get_pause.lock().unwrap().take();
+            if let Some((started, resume)) = pause {
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+            if self.failures.lock().unwrap().contains("get") {
+                return Err(Error::Message("injected get failure".to_owned()));
+            }
             let values = self.values.lock().unwrap();
             let key = self.existing_key(&values, key);
             Ok(key.and_then(|key| values.get(&key).cloned()))
@@ -1369,6 +1530,214 @@ mod tests {
 
         let outcome = get(&store, "PATH", false, false, true).unwrap();
         assert_eq!(outcome.message, "value\n");
+    }
+
+    #[test]
+    fn status_is_value_free_single_key_and_does_not_create_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("config");
+        let store = Store::new(Paths::from_root(&root));
+        let target = "ENVUP_STATUS_TARGET_7F3A9";
+        let other = "ENVUP_STATUS_OTHER_7F3A9";
+        let mut config = Config::default();
+        config
+            .variables
+            .insert(target.to_owned(), "stored-target-marker".to_owned());
+        config
+            .variables
+            .insert(other.to_owned(), "other-secret-marker".to_owned());
+        config
+            .notes
+            .insert(target.to_owned(), "private-note-marker".to_owned());
+        let mut state = State::default();
+        state
+            .managed_keys
+            .extend([target.to_owned(), other.to_owned()]);
+        store.save_config(&config).unwrap();
+        store.save_state(&state).unwrap();
+        let platform = FakePlatform::default();
+        platform.values.lock().unwrap().extend([
+            (target.to_owned(), "stored-target-marker".to_owned()),
+            (other.to_owned(), "other-secret-marker".to_owned()),
+        ]);
+
+        let outcome = status(&store, &platform, Some(target.to_owned()), true).unwrap();
+        assert!(!root.join(".lock").exists());
+        let output: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        let variables = output["variables"].as_array().unwrap();
+        assert_eq!(variables.len(), 1);
+        assert_eq!(variables[0]["key"], target);
+        assert_eq!(variables[0]["config"], "present");
+        assert_eq!(variables[0]["session"], "ok");
+        assert_eq!(variables[0]["pending"], false);
+        assert_eq!(output["integration"]["ok"], true);
+        assert!(variables[0].get("value").is_none());
+        assert!(variables[0].get("note").is_none());
+        assert!(!outcome.message.contains("stored-target-marker"));
+        assert!(!outcome.message.contains(other));
+        assert!(!outcome.message.contains("private-note-marker"));
+        assert_eq!(output["recovery_pending"], false);
+
+        let all = status(&store, &platform, None, true).unwrap();
+        assert!(all.message.contains(target));
+        assert!(all.message.contains(other));
+        assert!(!all.message.contains("stored-target-marker"));
+        assert!(!all.message.contains("other-secret-marker"));
+        assert!(!all.message.contains("private-note-marker"));
+        assert!(!root.join(".lock").exists());
+
+        let human = status(&store, &platform, Some(target.to_owned()), false).unwrap();
+        assert!(human.message.contains("PROCESS"));
+        assert!(human.message.contains("SESSION"));
+        assert!(!human.message.contains("stored-target-marker"));
+        assert!(!human.message.contains("private-note-marker"));
+        assert!(!root.join(".lock").exists());
+    }
+
+    #[test]
+    fn status_missing_store_and_key_are_zero_write_observations() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("missing");
+        let store = Store::new(Paths::from_root(&root));
+        let platform = FakePlatform::default();
+
+        let outcome = status(
+            &store,
+            &platform,
+            Some("ENVUP_STATUS_MISSING_7F3A9".to_owned()),
+            true,
+        )
+        .unwrap();
+        let output: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        assert_eq!(output["variables"][0]["config"], "absent");
+        assert_eq!(output["variables"][0]["process"], "cleared");
+        assert_eq!(output["variables"][0]["session"], "cleared");
+        assert_eq!(output["issues"], false);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn status_uses_platform_key_casing_and_hides_session_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("Path".to_owned(), "path-secret-marker".to_owned());
+        let mut state = State::default();
+        state.managed_keys.insert("PATH".to_owned());
+        store.save_config(&config).unwrap();
+        store.save_state(&state).unwrap();
+        let platform = FakePlatform {
+            case_insensitive: true,
+            ..FakePlatform::default()
+        };
+        platform
+            .values
+            .lock()
+            .unwrap()
+            .insert("PATH".to_owned(), "path-secret-marker".to_owned());
+
+        let outcome = status(&store, &platform, Some("PATH".to_owned()), true).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        assert_eq!(output["variables"].as_array().unwrap().len(), 1);
+        assert_eq!(output["variables"][0]["key"], "Path");
+        assert_eq!(output["variables"][0]["session"], "ok");
+        assert_eq!(output["variables"][0]["pending"], false);
+        assert!(!outcome.message.contains("path-secret-marker"));
+
+        let listing = list(&store, &platform, false, true, false).unwrap();
+        let listing: serde_json::Value = serde_json::from_str(&listing.message).unwrap();
+        assert_eq!(listing["variables"][0]["key"], "Path");
+        assert_eq!(listing["variables"][0]["notes"], serde_json::json!([]));
+
+        platform.fail("get");
+        let outcome = status(&store, &platform, Some("PATH".to_owned()), true).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        assert_eq!(output["variables"][0]["session"], "unknown");
+        assert_eq!(output["issues"], true);
+        assert!(!outcome.message.contains("injected get failure"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_waits_for_an_existing_lock_without_creating_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("config");
+        let store = Arc::new(Store::new(Paths::from_root(&root)));
+        let lock = store.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let child_store = Arc::clone(&store);
+        let child = std::thread::spawn(move || {
+            let platform = FakePlatform::default();
+            started_tx.send(()).unwrap();
+            status(&child_store, &platform, None, true).unwrap();
+            finished_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            finished_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+        drop(lock);
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        child.join().unwrap();
+        assert!(root.join(".lock").is_file());
+    }
+
+    #[test]
+    fn status_retries_when_a_writer_appears_during_platform_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(Paths::from_root(directory.path())));
+        let platform = Arc::new(FakePlatform::default());
+        let key = "ENVUP_STATUS_CONCURRENT_7F3A9";
+        let mut config = Config::default();
+        config.variables.insert(key.to_owned(), "before".to_owned());
+        let mut state = State::default();
+        state.managed_keys.insert(key.to_owned());
+        store.save_config(&config).unwrap();
+        store.save_state(&state).unwrap();
+        platform
+            .values
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), "before".to_owned());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        *platform.get_pause.lock().unwrap() = Some((started_tx, resume_rx));
+
+        let child_store = Arc::clone(&store);
+        let child_platform = Arc::clone(&platform);
+        let child = std::thread::spawn(move || {
+            status(
+                &child_store,
+                child_platform.as_ref(),
+                Some(key.to_owned()),
+                true,
+            )
+            .unwrap()
+        });
+        started_rx.recv().unwrap();
+        execute(
+            Command::Unset {
+                key: key.to_owned(),
+            },
+            &store,
+            platform.as_ref(),
+            true,
+        )
+        .unwrap();
+        resume_tx.send(()).unwrap();
+        let outcome = child.join().unwrap();
+        let output: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        assert_eq!(output["variables"][0]["config"], "absent");
+        assert_eq!(output["variables"][0]["process"], "cleared");
+        assert_eq!(output["variables"][0]["session"], "cleared");
+        assert_eq!(output["issues"], false);
     }
 
     #[test]
@@ -1793,7 +2162,10 @@ mod tests {
                 String::new(),
             ],
         ];
-        let output = render_table(&rows, true);
+        let output = render_table(
+            &rows,
+            &["KEY", "VALUE", "SHELL", "SESSION", "NOTE", "DETAIL"],
+        );
         let lines = output.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 5);
         assert!(
@@ -1843,7 +2215,7 @@ mod tests {
             "nvim".to_owned(),
             "Default editor".to_owned(),
         ]];
-        let output = render_table(&concise, false);
+        let output = render_table(&concise, &["KEY", "VALUE", "NOTE"]);
         assert!(output.starts_with("KEY     VALUE  NOTE\n"));
         assert!(!output.contains("SHELL"));
         assert!(!output.contains("SESSION"));

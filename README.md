@@ -117,6 +117,7 @@ envup set EMPTY ""
 envup unset EDITOR
 envup get EDITOR
 envup get API_TOKEN
+envup status EDITOR --json
 envup exec -- python script.py
 envup list
 envup list --issues --fail-on-issues
@@ -137,8 +138,9 @@ envup get API_TOKEN --reveal | some-command --read-token-stdin
 - `set` writes the desired value and applies it to the current platform session. `--note TEXT` attaches a user note without changing value masking. Updating a value without `--note` preserves its note. `set KEY --note TEXT` changes only the note of an existing managed key, and `--note=` clears it, including through Windows PowerShell 5.1 argument passing. Notes contain no control characters.
 - `unset` is idempotent and removes the variable, its display override, and its note from the config, shell, and platform session.
 - `get KEY` reads the authoritative config. Sensitive values remain masked, empty values display as `<empty>`, and missing keys fail. `--reveal` prints the exact value without escaping or a trailing newline; `--json` returns a versioned structured result and remains masked unless `--reveal` is also explicit.
+- `status [KEY]` reports value-free configuration, current-process, platform-session, integration, pending, and recovery state. It never prints values or notes and does not create config, state, directories, or lock files. `--json` emits a versioned structured result; an unmanaged key is reported as absent rather than failing like `get`. When `KEY` is present, `issues` covers that key plus global integration and recovery state, without inspecting other variables. Use `list` for diagnostic details.
 - `exec -- COMMAND [ARGS...]` runs a child process with authoritative managed values overlaid on its environment and stale managed keys removed. It does not modify the parent shell, config, state, or platform session, and returns the child's exit status.
-- `list` compares the desired config with the inherited shell environment and platform session. The default table shows only `KEY`, `VALUE`, and the user `NOTE`; synchronization columns and diagnostics appear when issues exist or `--issues` is requested. Sensitive values longer than eight characters show only the first and last four characters around a fixed `****` mask; shorter sensitive values remain fully masked. `--json` always includes full target statuses and emits versioned JSON, and `--fail-on-issues` returns status 3 when issues exist.
+- `list` compares the desired config with the current process environment and platform session. The default table shows only `KEY`, `VALUE`, and the user `NOTE`; synchronization columns and diagnostics appear when issues exist or `--issues` is requested. Sensitive values longer than eight characters show only the first and last four characters around a fixed `****` mask; shorter sensitive values remain fully masked. `--json` always includes full target statuses and emits versioned JSON, and `--fail-on-issues` returns status 3 when issues exist.
 - `version` prints the same package version as `--version` and `-V` without reading the managed configuration.
 - `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations. Use it after editing `config.toml`, importing TOML, or when `list --issues` reports drift.
 - `init SHELL` is an advanced command that prints shell integration without modifying startup files.
@@ -199,7 +201,7 @@ For Bash or Zsh, use `envup import bash PATH` or `envup import zsh PATH`. These 
 
 ## Automation and AI agents
 
-Use `get --json`, `list --json`, and `import ... --dry-run --json` instead of parsing tables or human diagnostics. JSON schemas are versioned, sensitive values remain masked by default, and failures include stable codes such as `key_not_found`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`. `export` is the explicit exception to masking because it produces a complete restorable backup.
+Use `status [KEY] --json` for zero-write inspection without values, notes, or lock-file creation. Use `get --json` when the task needs a stored value, `list --json` for full diagnostics, and `import ... --dry-run --json` for import previews instead of parsing tables or human diagnostics. JSON schemas are versioned, sensitive values remain masked by default, and failures include stable codes such as `key_not_found`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`. `export` is the explicit exception to masking because it produces a complete restorable backup.
 
 Prefer `envup exec -- program` when a program needs managed secrets through its environment. This avoids printing secrets into agent transcripts. Use `envup get KEY --reveal | program` only when the consumer requires the value through standard input. Do not use `echo` to inspect secrets, and do not request `--reveal` unless the task explicitly requires it.
 

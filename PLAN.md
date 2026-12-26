@@ -44,6 +44,7 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 | `envup set KEY --note TEXT` | 只更新已有变量的备注，不重写变量值或平台会话；空备注清除 |
 | `envup unset KEY` | 从配置、当前 shell 和系统会话删除；同时删除显示策略和备注；操作幂等，无需 `--force` |
 | `envup get KEY [--json] [--reveal]` | 从权威配置读取单键；默认脱敏，`--reveal` 输出无附加换行的原始值 |
+| `envup status [KEY] [--json]` | 零写入查询配置、当前进程、平台会话、集成和恢复状态；不输出值或备注，不创建目录或锁文件；指定键时 `issues` 只覆盖该键及全局集成/恢复状态 |
 | `envup exec -- COMMAND [ARGS...]` | 用权威配置覆盖子进程环境并清理陈旧受管键，不写父 shell 或平台状态 |
 | `envup list [--issues] [--json] [--fail-on-issues]` | 列出受管变量一致性；`--fail-on-issues` 在发现问题时返回 3 |
 | `envup setup` | 检测 shell，安装启动集成并执行首次平台同步；重复执行幂等 |
@@ -70,7 +71,14 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 - `list` 默认表格只展示脱敏目标值和用户备注；正常时不重复显示所有目标的 `ok`，存在异常或指定 `--issues` 时展开 `SHELL`、`SESSION` 和同步诊断。`--json` 始终包含完整状态并使用带版本的 schema，`--fail-on-issues` 发现问题时返回 3。
 - `get` 只读取权威配置；空值与缺失严格区分，默认脱敏，`--reveal` 不附加换行且必须显式指定。
 - `exec` 只修改子进程环境，配置覆盖继承值并清除已不受管的旧键；命令参数按操作系统参数传递，不经过 shell 拼接，子进程退出状态返回调用者。
-- `get --json`、`list --json` 和导入 dry-run JSON 提供稳定机器错误码，警告进入结构化 `warnings`，不混入表格。
+- `get --json`、`status --json`、`list --json` 和导入 dry-run JSON 提供稳定机器错误码，警告进入结构化 `warnings`，不混入表格。
+- `status` 使用无值 schema，区分 `process` 与平台 `session`；已有锁在整个观察期间持有共享读锁，无锁时在平台读取后再次检查并在必要时加锁重读，不创建任何存储文件。诊断详情仍由 `list` 提供，配置与状态解析错误只报告路径、字节位置和 schema 提示，不回显标量内容。
+
+### Agent 使用优化
+
+1. 第一阶段提供 `status [KEY] --json`，用零写入、无值的单键状态替代初检中的环境转储和全量列表。
+2. 第二阶段评估 `setup`、`set`、`unset`、`sync --json` 的逐目标结构化结果，明确保存、应用、进程可见性和重启要求。
+3. 后续按真实需求评估无回显秘密输入；不为了让 Agent 少一步而自动扩大 setup 或平台写入授权。
 
 ## 3. 状态模型与文件布局
 

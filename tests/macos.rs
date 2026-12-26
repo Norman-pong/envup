@@ -75,6 +75,48 @@ mod macos {
     }
 
     #[test]
+    fn status_json_is_single_key_value_free_and_zero_write() {
+        let fixture = Fixture::new();
+        let target = "ENVUP_STATUS_CLI_TARGET_7F3A9";
+        let other = "ENVUP_STATUS_CLI_OTHER_7F3A9";
+        fs::create_dir_all(&fixture.config).unwrap();
+        fs::write(
+            fixture.config.join("config.toml"),
+            format!("version = 1\n[variables]\n{target} = \"nvim\"\n{other} = \"cli-secret-marker\"\n[sensitive]\n{other} = true\n[notes]\n{target} = \"cli-private-note\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.config.join("state.toml"),
+            format!("version = 1\nmanaged_keys = [\"{target}\", \"{other}\"]\ndirty = false\n"),
+        )
+        .unwrap();
+
+        let output = fixture
+            .command()
+            .env(target, "nvim")
+            .args(["status", target, "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let variables = status["variables"].as_array().unwrap();
+        assert_eq!(variables.len(), 1);
+        assert_eq!(variables[0]["key"], target);
+        assert_eq!(variables[0]["config"], "present");
+        assert_eq!(variables[0]["process"], "ok");
+        assert_eq!(variables[0]["session"], "unknown");
+        assert_eq!(variables[0]["pending"], false);
+        assert_eq!(status["integration"]["ok"], false);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("nvim"));
+        assert!(!stdout.contains(other));
+        assert!(!stdout.contains("cli-secret-marker"));
+        assert!(!stdout.contains("cli-private-note"));
+        assert!(!fixture.config.join(".lock").exists());
+    }
+
+    #[test]
     fn set_uses_isolated_launchctl_and_restores_missing_agent() {
         let fixture = Fixture::new();
         fixture

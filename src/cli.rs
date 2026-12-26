@@ -71,6 +71,17 @@ pub enum Command {
         )]
         reveal: bool,
     },
+    #[command(about = "Show value-free status without creating store files")]
+    Status {
+        #[arg(
+            value_name = "KEY",
+            help = "Inspect one variable name",
+            add = clap_complete::ArgValueCandidates::new(get_key_candidates)
+        )]
+        key: Option<String>,
+        #[arg(long, help = "Print a structured JSON result")]
+        json: bool,
+    },
     #[command(
         about = "Run a command with the managed environment",
         after_help = "Example: envup exec -- python script.py"
@@ -195,7 +206,7 @@ pub enum ImportCommand {
 impl Command {
     fn json_output(&self) -> bool {
         match self {
-            Self::Get { json, .. } | Self::List { json, .. } => *json,
+            Self::Get { json, .. } | Self::Status { json, .. } | Self::List { json, .. } => *json,
             Self::Import { command } => command.json_output(),
             _ => false,
         }

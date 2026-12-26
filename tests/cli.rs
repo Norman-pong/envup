@@ -25,7 +25,8 @@ fn help_version_and_shell_init_are_available() {
         .success()
         .stdout(predicate::str::contains(
             "Synchronize environment variables",
-        ));
+        ))
+        .stdout(predicate::str::contains("\n  status"));
     envup()
         .arg("--version")
         .assert()
@@ -70,6 +71,98 @@ fn version_subcommand_matches_builtin_flags_without_config() {
         .stdout(expected)
         .stderr("");
     assert!(!config.join(".lock").exists());
+}
+
+#[test]
+fn status_invalid_key_json_errors_without_store_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config");
+    let output = envup()
+        .env("ENVUP_CONFIG_DIR", &config)
+        .args(["status", "BAD-KEY", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["schema"], 1);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["error"]["code"], "operation_failed");
+    assert!(!config.exists());
+}
+
+#[test]
+fn status_invalid_store_is_value_free_and_does_not_create_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "config.toml",
+            "version = \"status-version-secret\"\n",
+            "status-version-secret",
+        ),
+        (
+            "config.toml",
+            "version = 1\n[variables]\nAPI_TOKEN = 123456789\n",
+            "123456789",
+        ),
+        (
+            "config.toml",
+            "version = 1\n[variables]\nAPI_TOKEN = [\"status-invalid-secret-marker\"]\n",
+            "status-invalid-secret-marker",
+        ),
+        (
+            "config.toml",
+            "version = 1\n[variables]\nAPI_TOKEN = \"value\"\n[sensitive]\nAPI_TOKEN = \"status-sensitive-secret\"\n",
+            "status-sensitive-secret",
+        ),
+        (
+            "config.toml",
+            "version = 1\n[variables]\nAPI_TOKEN = \"value\"\n[notes]\nAPI_TOKEN = 987654321\n",
+            "987654321",
+        ),
+        (
+            "state.toml",
+            "version = \"status-state-version-secret\"\n",
+            "status-state-version-secret",
+        ),
+        (
+            "state.toml",
+            "version = 1\ndirty = \"status-state-dirty-secret\"\n",
+            "status-state-dirty-secret",
+        ),
+        (
+            "state.toml",
+            "version = 1\nmanaged_keys = \"status-state-keys-secret\"\n",
+            "status-state-keys-secret",
+        ),
+    ];
+
+    for (index, (file, contents, secret)) in cases.into_iter().enumerate() {
+        let config = directory.path().join(format!("config-{index}"));
+        fs::create_dir_all(&config).unwrap();
+        let path = config.join(file);
+        fs::write(&path, contents).unwrap();
+
+        let output = envup()
+            .env("ENVUP_CONFIG_DIR", &config)
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["ok"], false);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("at byte "), "{message}");
+        assert!(
+            message.contains("check the document syntax and schema"),
+            "{message}"
+        );
+        let rendered = String::from_utf8_lossy(&output.stderr);
+        assert!(!rendered.contains(secret), "{output:?}");
+        assert!(!config.join(".lock").exists(), "{output:?}");
+    }
 }
 
 #[test]

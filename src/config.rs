@@ -215,6 +215,17 @@ pub(crate) fn managed_keys_for_platform(
     canonical.into_values().collect()
 }
 
+fn invalid_toml(action: &str, path: &Path, error: toml::de::Error) -> Error {
+    let location = error
+        .span()
+        .map(|span| format!(" at byte {}", span.start))
+        .unwrap_or_default();
+    Error::Message(format!(
+        "{action} {}{location}; check the document syntax and schema",
+        path.display()
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     paths: Paths,
@@ -248,17 +259,47 @@ impl Store {
         Ok(StoreLock { _file: file })
     }
 
+    pub fn read_snapshot(&self) -> Result<(Config, State, Option<StoreLock>)> {
+        if let Some(lock) = self.shared_lock()? {
+            return Ok((self.load_config()?, self.load_state()?, Some(lock)));
+        }
+
+        let config = self.load_config()?;
+        let state = self.load_state()?;
+        if !self.lock_exists()? {
+            return Ok((config, state, None));
+        }
+
+        let lock = self.shared_lock()?.ok_or_else(|| {
+            Error::Message("envup lock disappeared while reading state".to_owned())
+        })?;
+        Ok((self.load_config()?, self.load_state()?, Some(lock)))
+    }
+
+    pub fn lock_exists(&self) -> Result<bool> {
+        let path = self.paths.lock_file();
+        path.try_exists()
+            .map_err(|error| io("cannot inspect lock", path, error))
+    }
+
+    fn shared_lock(&self) -> Result<Option<StoreLock>> {
+        let path = self.paths.lock_file();
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io("cannot open lock", path, error)),
+        };
+        file.lock_shared()
+            .map_err(|error| io("cannot lock", &path, error))?;
+        Ok(Some(StoreLock { _file: file }))
+    }
+
     pub fn load_config(&self) -> Result<Config> {
         let path = self.paths.config_file();
         match std::fs::read_to_string(&path) {
             Ok(contents) => {
-                let config: Config = toml::from_str(&contents).map_err(|error| {
-                    Error::Message(format!(
-                        "invalid config {}: {}",
-                        path.display(),
-                        error.message()
-                    ))
-                })?;
+                let config: Config = toml::from_str(&contents)
+                    .map_err(|error| invalid_toml("invalid config", &path, error))?;
                 config.validate()?;
                 Ok(config)
             }
@@ -279,13 +320,8 @@ impl Store {
         let path = self.paths.state_file();
         match std::fs::read_to_string(&path) {
             Ok(contents) => {
-                let state: State = toml::from_str(&contents).map_err(|error| {
-                    Error::Message(format!(
-                        "invalid state {}: {}",
-                        path.display(),
-                        error.message()
-                    ))
-                })?;
+                let state: State = toml::from_str(&contents)
+                    .map_err(|error| invalid_toml("invalid state", &path, error))?;
                 state.validate()?;
                 Ok(state)
             }
