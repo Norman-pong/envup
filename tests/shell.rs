@@ -41,9 +41,29 @@ fn shell_values() -> Vec<String> {
         .collect()
 }
 
+fn completion_fixture(config_dir: &std::path::Path) {
+    use envup::config::{Config, Paths, Store};
+
+    let store = Store::new(Paths::from_root(config_dir));
+    let mut config = Config::default();
+    config.variables.insert(
+        "ENVUP_GET_EDITOR".to_owned(),
+        "completion-editor-value".to_owned(),
+    );
+    config.variables.insert(
+        "ENVUP_GET_OTHER".to_owned(),
+        "completion-other-value".to_owned(),
+    );
+    config.notes.insert(
+        "ENVUP_GET_EDITOR".to_owned(),
+        "completion-private-note".to_owned(),
+    );
+    store.save_config(&config).unwrap();
+}
+
 #[cfg(unix)]
 mod unix {
-    use super::{import_commands, public_commands, shell_values};
+    use super::{completion_fixture, import_commands, public_commands, shell_values};
     use std::path::Path;
     use std::process::Command;
 
@@ -196,6 +216,7 @@ mod unix {
         }
         let directory = tempfile::tempdir().unwrap();
         let config_dir = directory.path().join("config");
+        completion_fixture(&config_dir);
         let integration = integration(shell);
         let script = format!("{integration}\n{script}");
         let mut args = match program {
@@ -221,7 +242,7 @@ mod unix {
     #[test]
     fn fish_tab_completion_lists_only_matching_candidates() {
         let script = format!(
-            "{}\ncomplete -C 'envup '\ncomplete -C 'envup import '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import fish --'\n",
+            "{}\ncomplete -C 'envup '\ncomplete -C 'envup import '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import fish --'\ncomplete -C 'envup get ENVUP_GET_E'\n",
             integration(ShellKind::Fish)
         );
         let Some(output) = completion_output("fish", ShellKind::Fish, &script) else {
@@ -241,6 +262,10 @@ mod unix {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
         assert!(candidates.contains(&"--skip-path"), "{output}");
+        assert!(candidates.contains(&"ENVUP_GET_EDITOR"), "{output}");
+        assert!(!candidates.contains(&"ENVUP_GET_OTHER"), "{output}");
+        assert!(!output.contains("completion-editor-value"), "{output}");
+        assert!(!output.contains("completion-private-note"), "{output}");
         assert!(!candidates.contains(&"init"), "{output}");
         assert!(!candidates.contains(&"__shell"), "{output}");
         assert!(!candidates.contains(&"import-fish"), "{output}");
@@ -255,7 +280,7 @@ mod unix {
     }
 
     #[test]
-    fn bash_tab_completion_lists_commands_and_shells() {
+    fn bash_tab_completion_lists_commands_shells_and_variables() {
         let Some(output) = completion_output(
             "bash",
             ShellKind::Bash,
@@ -273,6 +298,10 @@ COMP_WORDS=(envup setup --shell '')
 COMP_CWORD=3
 "$completion_function"
 printf '%s\n' "${COMPREPLY[@]}"
+COMP_WORDS=(envup get ENVUP_GET_E)
+COMP_CWORD=2
+"$completion_function"
+printf '%s\n' "${COMPREPLY[@]}"
 "#,
         ) else {
             return;
@@ -288,6 +317,10 @@ printf '%s\n' "${COMPREPLY[@]}"
         for candidate in shell_values() {
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
+        assert!(candidates.contains(&"ENVUP_GET_EDITOR"), "{output}");
+        assert!(!candidates.contains(&"ENVUP_GET_OTHER"), "{output}");
+        assert!(!output.contains("completion-editor-value"), "{output}");
+        assert!(!output.contains("completion-private-note"), "{output}");
         assert!(!candidates.contains(&"init"), "{output}");
         assert!(!candidates.contains(&"__shell"), "{output}");
         assert!(!candidates.contains(&"import-fish"), "{output}");
@@ -315,6 +348,9 @@ CURRENT=4
 words=(envup setup '')
 CURRENT=3
 "${_comps[envup]}"
+words=(envup get ENVUP_GET_E)
+CURRENT=3
+"${_comps[envup]}"
 "#,
         ) else {
             return;
@@ -340,6 +376,16 @@ CURRENT=3
         for candidate in shell_values() {
             assert!(output.lines().any(|line| line == candidate), "{output}");
         }
+        assert!(
+            output.lines().any(|line| line == "ENVUP_GET_EDITOR"),
+            "{output}"
+        );
+        assert!(
+            !output.lines().any(|line| line == "ENVUP_GET_OTHER"),
+            "{output}"
+        );
+        assert!(!output.contains("completion-editor-value"), "{output}");
+        assert!(!output.contains("completion-private-note"), "{output}");
         assert!(output.contains("--dry-run"), "{output}");
         assert!(
             !output.lines().any(|line| line.starts_with("init:")),
@@ -419,7 +465,7 @@ CURRENT=3
 }
 
 mod powershell_payload {
-    use super::{import_commands, public_commands, shell_values};
+    use super::{completion_fixture, import_commands, public_commands, shell_values};
     use std::fs;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -568,11 +614,12 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
     #[test]
-    fn tab_expansion_lists_public_commands_and_shells() {
+    fn tab_expansion_lists_commands_shells_and_variables() {
         let Some(program) = program() else {
             return;
         };
         let directory = tempfile::tempdir().unwrap();
+        completion_fixture(directory.path());
         let script = String::from(
             r#"$ErrorActionPreference = 'Stop'
 Invoke-Expression (& $env:ENVUP_TEST_BINARY init powershell | Out-String)
@@ -589,6 +636,7 @@ Write-EnvupCompletion 'envup '
 Write-EnvupCompletion 'envup import '
 Write-EnvupCompletion 'envup setup --shell '
 Write-EnvupCompletion 'envup import fish '
+Write-EnvupCompletion 'envup get ENVUP_GET_E'
 "#,
         );
         let output = Command::new(program)
@@ -617,6 +665,10 @@ Write-EnvupCompletion 'envup import fish '
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
         assert!(candidates.contains(&"--skip-path"), "{output}");
+        assert!(candidates.contains(&"ENVUP_GET_EDITOR"), "{output}");
+        assert!(!candidates.contains(&"ENVUP_GET_OTHER"), "{output}");
+        assert!(!output.contains("completion-editor-value"), "{output}");
+        assert!(!output.contains("completion-private-note"), "{output}");
         assert!(!candidates.contains(&"init"), "{output}");
         assert!(!candidates.contains(&"__shell"), "{output}");
         assert!(!candidates.contains(&"import-fish"), "{output}");

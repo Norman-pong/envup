@@ -62,7 +62,7 @@ Use `envup setup --dry-run` to inspect the selected startup file and platform ac
 
 Setup preserves existing startup contents, does not duplicate an existing integration, and uses atomic file replacement. Existing symbolic links are preserved. Unrecognized Fish integration files or damaged envup marker blocks are left unchanged and reported as errors.
 
-The shell integration registers dynamic Tab completion powered by `clap_complete`. Candidates come from the same Clap command definition used for parsing, so new commands and options do not require separate shell-specific completion tables. Hidden `init` and internal protocol commands are not offered as candidates. In Windows PowerShell 5.1, press Tab directly after a subcommand to list its options; an already-typed `-` is handled by PowerShell's own parameter-name completion before the custom completer runs.
+The shell integration registers dynamic Tab completion powered by `clap_complete`. Candidates come from the same Clap command definition used for parsing, so new commands and options do not require separate shell-specific completion tables. Hidden `init` and internal protocol commands are not offered as candidates. The `get` argument also completes managed variable names from `config.toml` without exposing values or notes. In Windows PowerShell 5.1, press Tab directly after a subcommand to list its options; an already-typed `-` is handled by PowerShell's own parameter-name completion before the custom completer runs.
 
 Restart your terminal after setup. A child process cannot update the environment of an already-running parent shell. Setup checks whether the current executable directory is present in `PATH` and prints a warning if it needs to be added.
 
@@ -109,6 +109,7 @@ envup get API_TOKEN
 envup exec -- python script.py
 envup list
 envup list --issues --fail-on-issues
+envup version
 envup export > backup.toml
 envup import toml backup.toml --dry-run
 envup sync
@@ -127,6 +128,7 @@ envup get API_TOKEN --reveal | some-command --read-token-stdin
 - `get KEY` reads the authoritative config. Sensitive values remain masked, empty values display as `<empty>`, and missing keys fail. `--reveal` prints the exact value without escaping or a trailing newline; `--json` returns a versioned structured result and remains masked unless `--reveal` is also explicit.
 - `exec -- COMMAND [ARGS...]` runs a child process with authoritative managed values overlaid on its environment and stale managed keys removed. It does not modify the parent shell, config, state, or platform session, and returns the child's exit status.
 - `list` compares the desired config with the inherited shell environment and platform session. The default table shows only `KEY`, `VALUE`, and the user `NOTE`; synchronization columns and diagnostics appear when issues exist or `--issues` is requested. Sensitive values longer than eight characters show only the first and last four characters around a fixed `****` mask; shorter sensitive values remain fully masked. `--json` always includes full target statuses and emits versioned JSON, and `--fail-on-issues` returns status 3 when issues exist.
+- `version` prints the same package version as `--version` and `-V` without reading the managed configuration.
 - `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations. Use it after editing `config.toml`, importing TOML, or when `list --issues` reports drift.
 - `init SHELL` is an advanced command that prints shell integration without modifying startup files.
 - `export` writes the complete authoritative config as TOML to standard output. It includes exact values, sensitive-display overrides, and notes, but excludes `state.toml`.

@@ -58,7 +58,10 @@ pub enum Command {
     },
     #[command(about = "Print one managed environment variable")]
     Get {
-        #[arg(help = "Variable name")]
+        #[arg(
+            help = "Variable name",
+            add = clap_complete::ArgValueCandidates::new(get_key_candidates)
+        )]
         key: String,
         #[arg(long, help = "Print a structured JSON result")]
         json: bool,
@@ -92,6 +95,8 @@ pub enum Command {
         #[arg(long, help = "Exit with status 3 when synchronization issues exist")]
         fail_on_issues: bool,
     },
+    #[command(about = "Print version information")]
+    Version,
     #[command(about = "Install shell integration and synchronize platform integration")]
     Setup {
         #[arg(
@@ -206,6 +211,20 @@ impl ImportCommand {
             | Self::Toml { json, .. } => *json,
         }
     }
+}
+
+fn get_key_candidates() -> Vec<clap_complete::CompletionCandidate> {
+    let Ok(store) = Store::discover() else {
+        return Vec::new();
+    };
+    let Ok(config) = store.load_config() else {
+        return Vec::new();
+    };
+    config
+        .variables
+        .into_keys()
+        .map(clap_complete::CompletionCandidate::new)
+        .collect()
 }
 
 pub fn completion(kind: ShellKind) -> Result<String> {

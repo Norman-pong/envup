@@ -97,6 +97,10 @@ pub fn execute(
             json,
             fail_on_issues,
         } => list(store, platform, issues, json, fail_on_issues),
+        Command::Version => Ok(Outcome::plain(format!(
+            "envup {}\n",
+            env!("CARGO_PKG_VERSION")
+        ))),
         Command::Setup { shell, dry_run } => setup(store, platform, shell, dry_run),
         Command::Sync => sync(store, platform, shell_assisted, true),
         Command::Init { shell: kind } => {

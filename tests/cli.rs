@@ -7,6 +7,16 @@ fn envup() -> Command {
     Command::cargo_bin("envup").unwrap()
 }
 
+fn complete_get(config_dir: &std::path::Path, current: &str) -> std::process::Output {
+    envup()
+        .env("ENVUP_CONFIG_DIR", config_dir)
+        .env("ENVUP_COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", "2")
+        .args(["--", "envup", "get", current])
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn help_version_and_shell_init_are_available() {
     envup()
@@ -35,6 +45,34 @@ fn help_version_and_shell_init_are_available() {
 }
 
 #[test]
+fn version_subcommand_matches_builtin_flags_without_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config");
+    let expected = format!("envup {}\n", env!("CARGO_PKG_VERSION"));
+    for argument in ["--version", "-V", "version"] {
+        envup()
+            .env("ENVUP_CONFIG_DIR", &config)
+            .arg(argument)
+            .assert()
+            .success()
+            .stdout(expected.clone())
+            .stderr("");
+    }
+    assert!(!config.exists());
+
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "invalid = true\n").unwrap();
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config)
+        .arg("version")
+        .assert()
+        .success()
+        .stdout(expected)
+        .stderr("");
+    assert!(!config.join(".lock").exists());
+}
+
+#[test]
 fn setup_is_the_public_installation_entrypoint() {
     envup()
         .arg("--help")
@@ -57,6 +95,73 @@ fn setup_is_the_public_installation_entrypoint() {
         .stdout(predicate::str::contains("Would create fish integration"));
     assert!(!home.exists());
     assert!(!config.exists());
+}
+
+#[test]
+fn get_completion_uses_only_config_keys_without_exposing_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let contents = "version = 1\n\n[variables]\nEDITOR = \"completion-editor-value\"\nAPI_TOKEN = \"completion-secret-token\"\nEMPTY = \"\"\n\n[sensitive]\nAPI_TOKEN = true\n\n[notes]\nEDITOR = \"completion-private-note\"\n";
+    fs::write(config_dir.join("config.toml"), contents).unwrap();
+    fs::write(
+        config_dir.join("state.toml"),
+        "version = 1\nmanaged_keys = [\"REMOVED\"]\ndirty = false\n",
+    )
+    .unwrap();
+
+    let output = complete_get(&config_dir, "");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| !line.starts_with('-'))
+            .collect::<Vec<_>>(),
+        ["API_TOKEN", "EDITOR", "EMPTY"]
+    );
+    assert_eq!(
+        fs::read_to_string(config_dir.join("config.toml")).unwrap(),
+        contents
+    );
+    assert!(!config_dir.join(".lock").exists());
+
+    let output = complete_get(&config_dir, "ED");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "EDITOR");
+}
+
+#[test]
+fn get_completion_is_quiet_and_side_effect_free_for_config_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_dir = directory.path().join("config");
+
+    let output = complete_get(&config_dir, "A");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(!config_dir.exists());
+
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "version = 1\n[variables]\nAPI_TOKEN = [\"invalid-completion-secret\"]\n",
+    )
+    .unwrap();
+    let output = complete_get(&config_dir, "A");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    envup()
+        .env("ENVUP_CONFIG_DIR", &config_dir)
+        .args(["get", "API_TOKEN"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid config"))
+        .stderr(predicate::str::contains("invalid-completion-secret").not());
 }
 
 #[test]
