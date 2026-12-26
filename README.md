@@ -34,6 +34,17 @@ cargo install --path .
 
 Rust `1.100.1` or a newer stable release is required.
 
+## Agent Skill
+
+External agents can install the envup skill through the open Agent Skills ecosystem. The Skills CLI requires Node.js 22.20 or newer.
+
+```sh
+npx skills add Norman-pong/envup --list
+npx skills add Norman-pong/envup --skill envup
+```
+
+The external agent or user chooses the installation target and scope. Installing the skill does not install envup or change the machine.
+
 ## Setup
 
 After installing envup, run:

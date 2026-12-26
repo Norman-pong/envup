@@ -35,3 +35,25 @@ jobs:
           path: ${{ matrix.binary }}
           retention-days: 1
           if-no-files-found: error
+
+  skill:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.20.0
+      - name: Validate public skill discovery
+        shell: bash
+        run: |
+          output="$(npx --yes skills@1.12.1 add . --list --no-telemetry --no-config)"
+          grep -F 'Found 1 skill' <<<"$output"
+          grep -F 'envup' <<<"$output"
+      - name: Test generic skill installation
+        shell: bash
+        run: |
+          consumer="$(mktemp -d "$RUNNER_TEMP/envup-skill-consumer.XXXXXX")"
+          cd "$consumer"
+          npx --yes skills@1.12.1 add "$GITHUB_WORKSPACE" --skill envup --project --yes --no-telemetry --no-config --json > install.json
+          node -e 'const fs = require("fs"); const result = JSON.parse(fs.readFileSync("install.json", "utf8")); if (result.length !== 1 || result[0].name !== "envup" || result[0].status !== "installed") process.exit(1)'
+          test -f .agents/skills/envup/SKILL.md

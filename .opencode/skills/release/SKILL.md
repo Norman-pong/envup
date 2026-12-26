@@ -1,6 +1,8 @@
 ---
 name: Envup Release
 description: 发布 envup 新版本并持续跟进到 crates.io 与 Homebrew Tap 可用。当用户要求整理提交、升级版本、跟进 CI、执行 Windows 发布回归、发布 crates.io、更新 brew formula 或恢复中断的发布流程时使用；也适用于“继续发布”“发布到 crates.io 和 brew”等请求。
+metadata:
+  internal: true
 ---
 
 # envup 发布流程
