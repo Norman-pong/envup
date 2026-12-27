@@ -1,8 +1,14 @@
 # envup 实施计划
 
-更新时间：2026-12-26
+更新时间：2026-12-27
 
-当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；0.4.1 已发布到 crates.io 和 Homebrew Tap。0.4.1 新增 `get` 变量名动态 Tab 补全与 `version` 子命令，并保留 `--version`、`-V`。补全仅提供 `config.toml` 的受管键名，不输出值或备注，配置缺失或无效时安静返回空变量候选且不写配置或平台会话。发布源码提交 `be98004` 对应 CI run `51919023808`，三平台格式、Clippy、测试、release 构建及产物上传全部通过；macOS 本机格式、Clippy、全部测试、release 构建、crate 打包及 release 二进制版本与补全验收通过。首轮 CI 暴露 Bash 5 测试驱动未传当前词的问题，修正后重新执行完整门禁并全绿，旧 run 未作为发布依据。
+当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；0.5.0 已发布到 crates.io 和 Homebrew Tap。0.5.0 新增通用 envup Agent Skill 与零写入、无值的 `status [KEY] [--json]`；公共 Skill 的默认发现与通用安装已在 CI 验收，内部发布技能不进入公共发现。发布源码提交 `1277e73` 对应 CI run `52048017822`，Skill 以及 macOS 26 arm64、Ubuntu 22.04、Windows 的格式、Clippy、测试、release 构建和产物上传全部通过；macOS 本机 144 项测试、格式、Clippy 与 release 构建也通过。此前 macOS 15 任务两次未分配 runner，macOS 14 已于 2026-11-02 退役，相关候选 run 均未作为发布依据；最终 macOS 26 arm64 任务实际执行并通过架构断言。
+
+WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `20abd835ce96c28f9cc4aa5fde5cb75868f291ee5051fdcbb9147f9e7eb31fe4`，复用上一轮成功的临时 `.cmd` 转发与补全 completer 适配，执行同一 CI exe。真实回归覆盖三种版本调用、`status` 零写入、单键与无值输出、`TabExpansion2` 补全、注册表、当前进程、TOML、备注、空值、脱敏、列表和重复 sync，输出 `WINDOWS_REGRESSION_OK` 与 `REMOTE_CLEANUP_OK`；默认 envup 配置、注册表测试键和上传目录均无残留，未将其记为桌面交互 ShellExecute 验收。crates.io 官方索引全新 `CARGO_HOME` 安装、API checksum 与静态源包 SHA-256 `c07a78f99133520a84c64976ea85907129ba138633441d9c49fa681336e58f56` 核对通过；Tap 提交 `3466515` 已推送，卸载本机 Homebrew 包后执行远端 formula 的实际源码安装、`brew test`、版本与 `status --help` 检查通过；livecheck 在提交前已显示 `0.5.0 ==> 0.5.0`。
+
+Linux 最终回归在 Ubuntu 22.04 x86_64 完成，139 项测试、并发 20/20、真实并发探针 17/17、systemd 456/456 和清理 21/21 全部通过且无残留；这些结果不替代完整注销重登周期。
+
+0.4.1 的历史发布中，新增 `get` 变量名动态 Tab 补全与 `version` 子命令，并保留 `--version`、`-V`。补全仅提供 `config.toml` 的受管键名，不输出值或备注，配置缺失或无效时安静返回空变量候选且不写配置或平台会话。发布源码提交 `be98004` 对应 CI run `51919023808`，三平台格式、Clippy、测试、release 构建及产物上传全部通过；macOS 本机格式、Clippy、全部测试、release 构建、crate 打包及 release 二进制版本与补全验收通过。首轮 CI 暴露 Bash 5 测试驱动未传当前词的问题，修正后重新执行完整门禁并全绿，旧 run 未作为发布依据。
 
 WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcdae118641ee9ff57e5df972d260c67a851f889cca56ee75504ef40f4971ff`，使用临时 `.cmd` 转发同一 CI exe，并将该受限环境中的补全 completer 路径适配到同一 `.cmd`，完成三种版本调用、真实 `TabExpansion2` 补全、注册表、当前进程、TOML、备注、空值、脱敏、列表与重复 sync 回归并清理；未将其记为桌面交互 ShellExecute 验收。crates.io 官方索引全新 `CARGO_HOME` 安装、API checksum 与静态源包 SHA-256 `7b576673eced529733153a0213ae9920a16674cedea5ace40fedbc84923f4c8d` 核对通过；Tap 提交 `105399b` 已推送，远端 formula 的实际源码重装、`brew test`、livecheck、版本与 `get` 补全检查通过。
 
