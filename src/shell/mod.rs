@@ -156,17 +156,21 @@ fi
 "#;
 
 const FISH: &str = r#"function envup
-    switch "$argv[1]"
-        case set unset sync
-            command envup __shell fish $argv | source
-            set -l envup_pipestatus $pipestatus
-            if test $envup_pipestatus[1] -ne 0
-                return $envup_pipestatus[1]
-            end
-            return $envup_pipestatus[2]
-        case '*'
+    if test "$argv[1]" = sync; or test "$argv[1]" = secret -a "$argv[2]" = migrate
+        if contains -- --dry-run $argv
             command envup $argv
+            return $status
+        end
+    else if not contains -- "$argv[1]" set unset
+        command envup $argv
+        return $status
     end
+    command envup __shell fish $argv | source
+    set -l envup_pipestatus $pipestatus
+    if test $envup_pipestatus[1] -ne 0
+        return $envup_pipestatus[1]
+    end
+    return $envup_pipestatus[2]
 end
 command envup __shell fish | source
 set -l envup_pipestatus $pipestatus
@@ -178,8 +182,17 @@ end
 "#;
 
 const BASH: &str = r#"envup() {
-    case "${1-}" in
-        set|unset|sync)
+    case "${1-}:${2-}" in
+        set:*|unset:*|sync:*|secret:migrate)
+            if [ "$1" = sync ] || [ "$1" = secret ]; then
+                local envup_arg
+                for envup_arg in "$@"; do
+                    if [ "$envup_arg" = --dry-run ]; then
+                        command envup "$@"
+                        return $?
+                    fi
+                done
+            fi
             local envup_output envup_status
             envup_output="$(command envup __shell bash "$@")"
             envup_status=$?
@@ -210,8 +223,17 @@ fi
 "#;
 
 const ZSH: &str = r#"envup() {
-    case "${1-}" in
-        set|unset|sync)
+    case "${1-}:${2-}" in
+        set:*|unset:*|sync:*|secret:migrate)
+            if [ "$1" = sync ] || [ "$1" = secret ]; then
+                local envup_arg
+                for envup_arg in "$@"; do
+                    if [ "$envup_arg" = --dry-run ]; then
+                        command envup "$@"
+                        return $?
+                    fi
+                done
+            fi
             local envup_output envup_status
             envup_output="$(command envup __shell zsh "$@")"
             envup_status=$?
@@ -280,7 +302,8 @@ namespace Zhimingcool.Envup {
 Remove-Variable envupNativeType, envupNativeSource -ErrorAction SilentlyContinue
 function envup {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    if ($args.Count -gt 0 -and $args[0] -in @('set', 'unset', 'sync')) {
+    $envupMigrate = $args.Count -ge 2 -and $args[0] -eq 'secret' -and $args[1] -eq 'migrate'
+    if ($args.Count -gt 0 -and ($args[0] -in @('set', 'unset') -or (($args[0] -eq 'sync' -or $envupMigrate) -and -not ($args -ccontains '--dry-run')))) {
         $envupCommand = (Get-Command envup -CommandType Application | Select-Object -First 1).Source
         if ($args[0] -eq 'set' -and $args.Count -eq 4 -and $args[2] -ceq '--' -and $null -ne $args[3] -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
             $envupOutput = $args[3] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
@@ -345,6 +368,8 @@ function envup {
             }
         }
         $global:LASTEXITCODE = $envupStatus
+    } elseif ($MyInvocation.ExpectingInput) {
+        $input | & (Get-Command envup -CommandType Application | Select-Object -First 1).Source @args
     } else {
         & (Get-Command envup -CommandType Application | Select-Object -First 1).Source @args
     }

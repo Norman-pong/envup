@@ -390,10 +390,15 @@ fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
         }
     };
     match cli.command {
-        Command::Set { .. } | Command::Unset { .. } | Command::Sync => {}
+        Command::Set { .. }
+        | Command::Unset { .. }
+        | Command::Sync
+        | Command::Secret {
+            command: SecretCommand::Migrate { .. },
+        } => {}
         _ => {
             return Err(Error::Message(
-                "the shell protocol only supports set, unset, and sync".to_owned(),
+                "the shell protocol only supports set, unset, sync and secret migrate".to_owned(),
             ));
         }
     }

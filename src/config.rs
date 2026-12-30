@@ -122,6 +122,14 @@ pub(crate) fn lookup_for_platform<'a, T>(
     }
 }
 
+pub(crate) fn normalized(key: &str) -> String {
+    if cfg!(windows) {
+        key.to_ascii_uppercase()
+    } else {
+        key.to_owned()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {

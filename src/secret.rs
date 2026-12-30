@@ -10,6 +10,7 @@ use crate::config::{
 };
 use crate::credential::{self, Backend};
 use crate::error::{Error, Result};
+use crate::platform::Platform;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,16 @@ pub enum SecretCommand {
     },
     #[command(about = "Remove a local credential or unlink an external reference")]
     Unset { key: String },
+    #[command(
+        about = "Move a plaintext variable to the system store and clear the managed session"
+    )]
+    Migrate {
+        key: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        metadata: Metadata,
+    },
     #[command(about = "Retry pending credential deletions after an interrupted operation")]
     Cleanup,
 }
@@ -287,7 +298,13 @@ fn inspect(
     Ok(Outcome::plain(text))
 }
 
-pub(crate) fn run(store: &Store, command: SecretCommand, backend: &dyn Backend) -> Result<Outcome> {
+pub(crate) fn run(
+    store: &Store,
+    command: SecretCommand,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+    backend: &dyn Backend,
+) -> Result<Outcome> {
     use SecretCommand::*;
     let transaction = transaction::Transaction { store, backend };
     match command {
@@ -313,5 +330,10 @@ pub(crate) fn run(store: &Store, command: SecretCommand, backend: &dyn Backend) 
         }
         Unset { key } => transaction.unset(&key),
         Cleanup => transaction.cleanup(),
+        Migrate {
+            key,
+            dry_run,
+            metadata,
+        } => transaction.migrate(&key, metadata, dry_run, platform, shell_assisted),
     }
 }

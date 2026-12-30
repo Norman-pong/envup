@@ -2,6 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::app::{execute, tests::FakePlatform};
+use crate::cli::Command;
 use crate::config::Paths;
 
 #[derive(Default)]
@@ -48,6 +50,124 @@ impl Backend for Vault {
             "missing"
         }
     }
+}
+
+fn migration() -> SecretCommand {
+    SecretCommand::Migrate {
+        key: "API_TOKEN".into(),
+        dry_run: false,
+        metadata: Metadata::default(),
+    }
+}
+
+fn ordinary(store: &Store, platform: &dyn Platform) {
+    let mut config = Config::default();
+    config
+        .variables
+        .insert("API_TOKEN".into(), "fixture-plaintext".into());
+    config
+        .notes
+        .insert("API_TOKEN".into(), "fixture-note".into());
+    config.sensitive.insert("API_TOKEN".into(), false);
+    store.save_config(&config).unwrap();
+    platform.set("API_TOKEN", "fixture-plaintext").unwrap();
+}
+
+#[test]
+fn migration_verifies_before_removing_plaintext_and_drops_display_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let platform = FakePlatform::default();
+    let vault = Vault::default();
+    ordinary(&store, &platform);
+    let original = store.load_config().unwrap();
+    for failure in ["put", "verify"] {
+        vault.fail.set(failure);
+        let err = run(&store, migration(), &platform, true, &vault).unwrap_err();
+        assert!(!err.to_string().contains("fixture"));
+        assert_eq!(store.load_config().unwrap(), original);
+        assert!(platform.get("API_TOKEN").unwrap().is_some());
+        run(&store, SecretCommand::Cleanup, &platform, false, &vault).unwrap();
+        assert!(vault.values.borrow().is_empty());
+        assert_eq!(store.load_state().unwrap(), Default::default());
+    }
+    vault.fail.set("");
+    let result = run(&store, migration(), &platform, true, &vault).unwrap();
+    assert!(result.shell.unwrap().unset.contains("API_TOKEN"));
+    assert!(result.diagnostics.contains("running processes"));
+    assert!(platform.get("API_TOKEN").unwrap().is_none());
+    let config = store.load_config().unwrap();
+    assert_eq!(config.portable(), Config::default());
+    assert_eq!(
+        resolve(&config, "API_TOKEN", &vault).unwrap().as_str(),
+        "fixture-plaintext"
+    );
+    for path in [store.paths().config_file(), store.paths().state_file()] {
+        assert!(!std::fs::read_to_string(path).unwrap().contains("fixture"));
+    }
+}
+
+#[test]
+fn direct_migration_retains_shell_cleanup_across_login_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let platform = FakePlatform::default();
+    let vault = Vault::default();
+    ordinary(&store, &platform);
+    let result = run(&store, migration(), &platform, false, &vault).unwrap();
+    assert!(result.shell.is_none());
+    assert!(result.diagnostics.contains("envup sync"));
+    crate::app::restore(&store, &platform).unwrap();
+    assert!(
+        store
+            .load_state()
+            .unwrap()
+            .managed_keys
+            .contains("API_TOKEN")
+    );
+    let error = execute(
+        Command::Unset {
+            key: "API_TOKEN".into(),
+        },
+        &store,
+        &platform,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "secret_conflict");
+    let sync = Command::Sync;
+    let outcome = execute(sync, &store, &platform, true).unwrap();
+    assert!(outcome.shell.unwrap().unset.contains("API_TOKEN"));
+    assert!(store.load_state().unwrap().managed_keys.is_empty());
+    assert_eq!(vault.reads.get(), 1);
+}
+
+#[test]
+fn session_failure_is_recoverable_without_opening_the_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let platform = FakePlatform::default();
+    let vault = Vault::default();
+    ordinary(&store, &platform);
+    platform.fail("unset");
+    let error = run(&store, migration(), &platform, true, &vault).unwrap_err();
+    assert_eq!(error.code(), "partial_failure");
+    assert!(error.to_string().contains("envup sync"));
+    assert!(!error.to_string().contains("fixture"));
+    assert!(store.load_config().unwrap().variables.is_empty());
+    let pending = store.load_state().unwrap();
+    assert!(pending.dirty && pending.managed_keys.contains("API_TOKEN"));
+    let repaired = FakePlatform::default();
+    repaired.set("API_TOKEN", "fixture-stale").unwrap();
+    for _ in 0..2 {
+        let sync = Command::Sync;
+        let outcome = execute(sync, &store, &repaired, true).unwrap();
+        assert!(outcome.shell.unwrap().values.is_empty());
+        assert!(repaired.get("API_TOKEN").unwrap().is_none());
+        assert_eq!(store.load_state().unwrap(), Default::default());
+    }
+    assert_eq!(vault.reads.get(), 1);
+    assert_eq!(vault.values.borrow().len(), 1);
 }
 
 #[test]

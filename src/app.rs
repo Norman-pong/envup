@@ -39,7 +39,7 @@ impl Outcome {
         self
     }
 
-    fn with_diagnostics(mut self, diagnostics: String) -> Self {
+    pub(crate) fn with_diagnostics(mut self, diagnostics: String) -> Self {
         self.diagnostics = diagnostics;
         self
     }
@@ -93,9 +93,13 @@ pub fn execute(
         ),
         Command::Status { key, json } => status(store, platform, key, json),
         Command::Exec { command } => exec(store, command, platform.keys_are_case_insensitive()),
-        Command::Secret { command } => {
-            crate::secret::run(store, command, &crate::credential::Native)
-        }
+        Command::Secret { command } => crate::secret::run(
+            store,
+            command,
+            platform,
+            shell_assisted,
+            &crate::credential::Native,
+        ),
         Command::List {
             issues,
             json,
@@ -579,7 +583,7 @@ fn uninstall_partial_error(report: Report, skipped: Option<&str>) -> Error {
 }
 
 pub fn restore(store: &Store, platform: &dyn Platform) -> Result<()> {
-    sync(store, platform, true, false).map(|_| ())
+    sync(store, platform, false, false).map(|_| ())
 }
 
 fn setup(
@@ -753,7 +757,7 @@ fn unset(
     if crate::config::lookup(&config.secrets, key).is_some() {
         return Err(Error::coded(
             "secret_conflict",
-            "private variable; use `envup secret unset` to remove it",
+            "private variable; use `envup secret unset` to remove it or `envup sync` to finish migration",
         ));
     }
     let mut state = store.load_state()?;
@@ -865,6 +869,14 @@ fn sync_locked(
     }
 
     complete_sync_state(&config, &mut state, &previous, report.failures.is_empty());
+    if !shell_assisted {
+        state.managed_keys.extend(
+            previous
+                .iter()
+                .filter(|key| crate::config::lookup(&config.secrets, key).is_some())
+                .cloned(),
+        );
+    }
     record_result(
         &mut report,
         "envup",
@@ -1372,7 +1384,7 @@ fn match_status(desired: Option<&str>, actual: Option<&OsStr>) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -1381,7 +1393,7 @@ mod tests {
     use crate::config::Paths;
 
     #[derive(Default)]
-    struct FakePlatform {
+    pub(crate) struct FakePlatform {
         values: Mutex<BTreeMap<String, String>>,
         failures: Mutex<BTreeSet<String>>,
         get_pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -1393,7 +1405,7 @@ mod tests {
     }
 
     impl FakePlatform {
-        fn fail(&self, operation: &str) {
+        pub(crate) fn fail(&self, operation: &str) {
             self.failures.lock().unwrap().insert(operation.to_owned());
         }
 
