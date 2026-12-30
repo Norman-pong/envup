@@ -2,7 +2,7 @@
 name: envup
 description: Install and use envup for persistent user environment variables. Use for setup, set/get, exec, sync, and recovery; not for project-only .env files.
 license: MIT
-compatibility: Requires envup 0.4.1 or newer.
+compatibility: Requires envup 0.5.0 or newer.
 ---
 
 # envup
@@ -12,14 +12,13 @@ Manage persistent environment variables for the current user. Use the project's 
 ## Check the environment
 
 1. Locate envup with `command -v envup` on Unix or `Get-Command envup` in PowerShell.
-2. Run `envup --version` and require 0.4.1 or newer.
-3. Run `envup setup --dry-run`; it previews initialization without creating files or changing the platform.
+2. Run `envup --version` and require 0.5.0 or newer.
+3. For a strict no-write check, run `envup status --json` or `envup status KEY --json`. It reports state without values or notes and does not create config, state, directories, or lock files. Do not substitute `envup list`: its store lock may create the configuration directory and `.lock`.
+4. When initialization needs inspection, run `envup setup --dry-run`; it previews initialization without creating files or changing the platform.
 
 If envup is missing, offer `brew install norman-pong/tap/envup` or `cargo install envup`. Do not install or upgrade without authorization. If the shell is unclear, ask rather than inspecting unrelated variables.
 
 A request to set a variable does not by itself authorize setup. If the preview shows missing initialization, explain its effects and obtain setup authorization first.
-
-For a strict no-write check, do not run `envup list`: its store lock may create the configuration directory and `.lock`.
 
 ## Set and get
 
@@ -42,9 +41,9 @@ For secrets, use `envup set API_TOKEN --stdin` and supply the value through a pr
 
 Use `sync` after manual config edits, imports, drift, or incomplete operations, not after every `set`. It reapplies desired state and is idempotent. For `setup`, `set`, and `sync`, treat any nonzero exit as incomplete.
 
-For a partial failure, report completed and uncompleted targets. Keep the same configuration and user context for diagnosis and recovery; separate authorization is required for additional setup, config, or permission changes. When diagnostic access is authorized, run `envup list --issues --json`. Read only `recovery_pending`, `integration.ok`, and each relevant key's `shell` and `session`; do not copy raw JSON, values, user notes, or diagnostics into the response.
+For a partial failure, report completed and uncompleted targets. Keep the same configuration and user context for diagnosis and recovery; separate authorization is required for additional setup, config, or permission changes. Start with `envup status KEY --json`. When detailed diagnostic access is authorized, use `envup list --issues --json`; read only the relevant status fields and do not copy raw JSON, values, user notes, or diagnostics into the response.
 
-Fix the reported cause, run authorized `envup sync`, then repeat the filtered status check. Require `recovery_pending=false`, `integration.ok=true`, and the expected session states. Report any remaining shell/process issues rather than hiding them; the agent's own process may still need a restart.
+Fix the reported cause, run authorized `envup sync`, then repeat `envup status KEY --json`. Require `recovery_pending=false`, `integration.ok=true`, and the expected session states. Report any remaining shell/process issues rather than hiding them; the agent's own process may still need a restart.
 
 ## Safety
 
