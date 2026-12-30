@@ -2,7 +2,23 @@
 
 更新时间：2026-12-30
 
-当前阶段：0.6.0 本地开发与验收，尚未发布。新增系统凭据存储、按需执行、显式 Profile、三格式转换、无值预览与检查、审计和模板。沿用版本 1 配置，旧配置缺省私密绑定与 Profile 均为空。使用新字段后应统一升级二进制和 Shell 集成。真实凭据库、外部提供方、三平台会话与清理仍需按本版候选提交和产物取得证据。
+当前阶段：0.6.0 已发布到 [crates.io](https://crates.io/crates/envup/0.6.0) 和 [Homebrew Tap](https://github.com/Norman-pong/homebrew-tap/commit/aba7f5aa20038ea8e6f73419322908686a12b36d)。新增系统凭据存储、按需执行、显式 Profile、三格式转换、无值预览与检查、审计和模板。沿用版本 1 配置，旧配置缺省私密绑定与 Profile 均为空。使用新字段后应统一升级二进制和 Shell 集成。
+
+### 0.6.0 发布与验收
+
+发布源码 `b1ed816` 对应 [CI run 52679279855](https://github.com/Norman-pong/envup/actions/runs/52679279855)，三平台构建与 Skill 检查全部通过。本机通过格式检查、Clippy、Rust 测试、release 构建、离线打包和 51 项发布脚本测试。本机缺少 PowerShell，相关包装器测试按条件跳过；实际 PowerShell 5.1 回归在 Windows 上完成。
+
+三平台均使用该次 CI 的二进制，实测原生凭据保存、轮换与迁移（`native_credentials`）、显式映射、Profile 和标准输入（`secret_exec`）、凭据删除与清理回查（`credential_cleanup`）。测试键和临时资源已清理。
+
+| 平台 | CI 二进制 SHA-256 | 实测范围 |
+| --- | --- | --- |
+| macOS arm64 | `b0b4905bba2934103111040bf15d66911661cab600ff6c560ba43ca831efe36b` | 当前账户使用临时 HOME、Keychain 和 Zsh 配置，验证 launchd 继承、漂移修复、迁移中断与正常恢复。原登录服务已恢复，原钥匙串偏好未变。 |
+| Ubuntu 22.04 x86_64 | `0ea4d925a9ae987b4b81261368ab7ee4b4fee0e9459e86abcbe0742e602e2683` | 隔离 D-Bus 和 Secret Service，验证 Bash、真实 systemd 用户会话、新进程继承、迁移恢复与清理。 |
+| Windows x86_64 | `67a4d2522288a444c429950c7833a37c0fed8d1cafbde6326e0d50a2d90dc1d7` | PowerShell 5.1 通过临时 `.cmd` 转发同一 exe，验证补全、注册表与进程同步。SSH 会话写入或回读失败时未回退到明文；已登录桌面中的普通权限任务完成 Credential Manager 验收、待处理项清理和迁移恢复，任务已删除。 |
+
+crates.io API、官方索引与静态源包 SHA-256 一致：`8784b8aee7e6998ec38e7893c8f478cc283c3dc3bba89dc0fc73a3f565994635`。使用全新 HOME、CARGO_HOME 和安装目录从官方索引安装，通过版本和命令帮助检查。Tap 提交 `aba7f5a` 经 `brew update` 核对后，移除本地验证安装的 0.6.0，按远端公式重新从源码构建。安装收据与 Tap 提交一致，`brew test`、版本和用户会话检查通过。
+
+未覆盖：三平台完整注销重登、Windows 桌面 ShellExecute/GUI、真实 1Password `op` 和 Bitwarden `bw` 调用。
 
 ### 历史发布与验收
 
