@@ -101,6 +101,7 @@ pub fn execute(
             &crate::credential::Native,
         ),
         Command::Profile { command } => crate::profile::run(store, command),
+        Command::Diff { left, right, json } => crate::profile::diff(store, &left, &right, json),
         Command::List {
             issues,
             json,

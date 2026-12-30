@@ -108,6 +108,13 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::profile::ProfileCommand,
     },
+    #[command(about = "Compare two profiles without showing values")]
+    Diff {
+        left: String,
+        right: String,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Show synchronization status")]
     List {
         #[arg(long, help = "Show only synchronization issues")]
@@ -218,6 +225,7 @@ impl Command {
     fn json_output(&self) -> bool {
         match self {
             Self::Get { json, .. } | Self::Status { json, .. } | Self::List { json, .. } => *json,
+            Self::Diff { json, .. } => *json,
             Self::Profile { command } => command.json_output(),
             Self::Secret { command } => command.json_output(),
             Self::Import { command } => command.json_output(),

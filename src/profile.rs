@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clap::Subcommand;
 use serde_json::json;
@@ -115,6 +115,45 @@ pub(crate) fn run(store: &Store, command: ProfileCommand) -> Result<Outcome> {
         ProfileCommand::Unset { name, key } => unset(store, &name, &key),
         ProfileCommand::Delete { name } => delete(store, &name),
     }
+}
+
+pub(crate) fn diff(store: &Store, left: &str, right: &str, json: bool) -> Result<Outcome> {
+    let config = store.load_config()?;
+    let (left_name, left_profile) = find_profile(&config, left)?;
+    let (right_name, right_profile) = find_profile(&config, right)?;
+    let differences = differences(&config, left_profile, right_profile);
+
+    if json {
+        let entries = differences
+            .iter()
+            .map(|difference| {
+                json!({
+                    "name": difference.name,
+                    "status": difference.status,
+                })
+            })
+            .collect::<Vec<_>>();
+        let output = json!({
+            "schema": 1,
+            "left": left_name,
+            "right": right_name,
+            "differences": entries,
+        });
+        return Ok(Outcome::plain(format!("{output}\n")));
+    }
+
+    if differences.is_empty() {
+        return Ok(Outcome::plain("No differences.\n".to_owned()));
+    }
+
+    let mut output = String::new();
+    for difference in differences {
+        output.push_str(&difference.name);
+        output.push_str("  ");
+        output.push_str(difference.status);
+        output.push('\n');
+    }
+    Ok(Outcome::plain(output))
 }
 
 pub(crate) fn validate(name: &str, profile: &Profile, config: &Config) -> Result<()> {
@@ -383,16 +422,94 @@ fn validate_profile_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+struct Difference {
+    name: String,
+    status: &'static str,
+}
+
+struct Binding<'a> {
+    name: &'a str,
+    is_secret: bool,
+    value: String,
+}
+
+fn differences(config: &Config, left: &Profile, right: &Profile) -> Vec<Difference> {
+    let left_bindings = profile_bindings(config, left);
+    let right_bindings = profile_bindings(config, right);
+    let names = left_bindings
+        .keys()
+        .chain(right_bindings.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut differences = Vec::new();
+    for name in names {
+        let left_binding = left_bindings.get(&name);
+        let right_binding = right_bindings.get(&name);
+        let status = match (left_binding, right_binding) {
+            (Some(left_binding), Some(right_binding))
+                if left_binding.is_secret == right_binding.is_secret
+                    && left_binding.value == right_binding.value =>
+            {
+                continue;
+            }
+            (Some(_), Some(_)) => "different",
+            (Some(_), None) => "missing_right",
+            (None, Some(_)) => "missing_left",
+            (None, None) => continue,
+        };
+        let display_name = left_binding
+            .or(right_binding)
+            .map(|binding| binding.name)
+            .unwrap_or_default()
+            .to_owned();
+        differences.push(Difference {
+            name: display_name,
+            status,
+        });
+    }
+    differences
+}
+
+fn profile_bindings<'a>(config: &Config, profile: &'a Profile) -> BTreeMap<String, Binding<'a>> {
+    let mut bindings = BTreeMap::new();
+    for (name, value) in &profile.variables {
+        bindings.insert(
+            normalized(name),
+            Binding {
+                name,
+                is_secret: false,
+                value: value.clone(),
+            },
+        );
+    }
+    for (target, source) in &profile.secrets {
+        let source = lookup(&config.secrets, source).unwrap_or(source.as_str());
+        bindings.insert(
+            normalized(target),
+            Binding {
+                name: target,
+                is_secret: true,
+                value: normalized(source),
+            },
+        );
+    }
+    bindings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Secret;
+    use crate::config::{Paths, Secret};
     use clap::Parser;
 
     #[derive(Parser)]
     struct ProfileCli {
         #[command(subcommand)]
         command: ProfileCommand,
+    }
+
+    fn store(directory: &tempfile::TempDir) -> Store {
+        Store::new(Paths::from_root(directory.path()))
     }
 
     fn secret(source: &str) -> Secret {
@@ -627,5 +744,136 @@ mod tests {
         profile.variables.insert("PATH".to_owned(), "a".to_owned());
         profile.variables.insert("Path".to_owned(), "b".to_owned());
         assert!(validate("dev", &profile, &config).is_err());
+    }
+
+    #[test]
+    fn diff_reports_only_names_and_statuses_without_plaintext_or_notes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory);
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("BASE".to_owned(), "global-plaintext-marker".to_owned());
+        config
+            .notes
+            .insert("BASE".to_owned(), "private-note-marker".to_owned());
+        config
+            .secrets
+            .insert("SECRET_A".to_owned(), secret("op://vault/item/a"));
+        config
+            .secrets
+            .insert("SECRET_B".to_owned(), secret("op://vault/item/b"));
+
+        let mut dev = Profile::default();
+        dev.variables
+            .insert("DIFFERENT".to_owned(), "left-plaintext-marker".to_owned());
+        dev.variables
+            .insert("SAME".to_owned(), "same-plaintext-marker".to_owned());
+        dev.variables
+            .insert("LEFT_ONLY".to_owned(), "left-only-marker".to_owned());
+        dev.variables
+            .insert("KIND".to_owned(), "left-kind-marker".to_owned());
+        dev.secrets
+            .insert("API_TOKEN".to_owned(), "SECRET_A".to_owned());
+        dev.secrets
+            .insert("SAME_SECRET".to_owned(), "SECRET_A".to_owned());
+
+        let mut prod = Profile::default();
+        prod.variables
+            .insert("DIFFERENT".to_owned(), "right-plaintext-marker".to_owned());
+        prod.variables
+            .insert("SAME".to_owned(), "same-plaintext-marker".to_owned());
+        prod.variables
+            .insert("RIGHT_ONLY".to_owned(), "right-only-marker".to_owned());
+        prod.secrets
+            .insert("KIND".to_owned(), "SECRET_A".to_owned());
+        prod.secrets
+            .insert("API_TOKEN".to_owned(), "SECRET_B".to_owned());
+        prod.secrets
+            .insert("SAME_SECRET".to_owned(), "SECRET_A".to_owned());
+
+        config.profiles.insert("dev".to_owned(), dev);
+        config.profiles.insert("prod".to_owned(), prod);
+        store.save_config(&config).unwrap();
+
+        let human = diff(&store, "dev", "prod", false).unwrap();
+        let rows = human
+            .message
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["API_TOKEN", "different"],
+                vec!["DIFFERENT", "different"],
+                vec!["KIND", "different"],
+                vec!["LEFT_ONLY", "missing_right"],
+                vec!["RIGHT_ONLY", "missing_left"],
+            ]
+        );
+        assert!(human.message.contains("LEFT_ONLY  missing_right"));
+        assert!(human.message.contains("RIGHT_ONLY  missing_left"));
+        for forbidden in [
+            "left-plaintext-marker",
+            "right-plaintext-marker",
+            "same-plaintext-marker",
+            "left-only-marker",
+            "right-only-marker",
+            "left-kind-marker",
+            "global-plaintext-marker",
+            "private-note-marker",
+            "SECRET_A",
+            "SECRET_B",
+            "op://vault",
+        ] {
+            assert!(!human.message.contains(forbidden), "{forbidden}");
+        }
+        assert!(!human.message.contains("SAME"));
+
+        let json = diff(&store, "dev", "prod", true).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&json.message).unwrap();
+        assert_eq!(output["schema"], 1);
+        assert_eq!(output["left"], "dev");
+        assert_eq!(output["right"], "prod");
+        let entries = output["differences"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0]["name"], "API_TOKEN");
+        assert_eq!(entries[0]["status"], "different");
+        assert_eq!(entries[1]["name"], "DIFFERENT");
+        assert_eq!(entries[1]["status"], "different");
+        assert_eq!(entries[2]["name"], "KIND");
+        assert_eq!(entries[2]["status"], "different");
+        assert_eq!(entries[3]["name"], "LEFT_ONLY");
+        assert_eq!(entries[3]["status"], "missing_right");
+        assert_eq!(entries[4]["name"], "RIGHT_ONLY");
+        assert_eq!(entries[4]["status"], "missing_left");
+        for entry in entries {
+            assert_eq!(entry.as_object().unwrap().len(), 2);
+        }
+        for forbidden in [
+            "left-plaintext-marker",
+            "right-plaintext-marker",
+            "same-plaintext-marker",
+            "left-only-marker",
+            "right-only-marker",
+            "left-kind-marker",
+            "global-plaintext-marker",
+            "private-note-marker",
+            "SECRET_A",
+            "SECRET_B",
+            "op://vault",
+        ] {
+            assert!(!json.message.contains(forbidden), "{forbidden}");
+        }
+
+        let same = diff(&store, "dev", "dev", false).unwrap();
+        assert_eq!(same.message, "No differences.\n");
+        let same_json = diff(&store, "dev", "dev", true).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&same_json.message).unwrap();
+        assert!(output["differences"].as_array().unwrap().is_empty());
+
+        let error = diff(&store, "dev", "missing", false).unwrap_err();
+        assert_eq!(error.code(), "profile_not_found");
     }
 }
