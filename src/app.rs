@@ -2406,6 +2406,31 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_preserves_pending_credential_recovery_even_on_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::at(directory.path().join("home"));
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let platform = FakePlatform::default();
+        let mut state = State::default();
+        state.credential_cleanup.insert("a".repeat(32));
+        store.save_state(&state).unwrap();
+        for dry_run in [true, false] {
+            let error = uninstall_with_context(
+                &context,
+                &store,
+                &platform,
+                Some(shell::ShellKind::Fish),
+                dry_run,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "cleanup_pending");
+            assert_eq!(store.load_state().unwrap(), state);
+            assert_eq!(*platform.uninstalls.lock().unwrap(), 0);
+            assert_eq!(store.lock_exists().unwrap(), !dry_run);
+        }
+    }
+
+    #[test]
     fn uninstall_failure_preserves_recovery_and_retry_finishes() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");

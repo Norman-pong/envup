@@ -11,6 +11,8 @@ use crate::config::{
 use crate::credential::{self, Backend};
 use crate::error::{Error, Result};
 
+#[cfg(test)]
+mod tests;
 mod transaction;
 
 #[derive(Debug, Default, Args)]
