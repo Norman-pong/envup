@@ -9,7 +9,7 @@ use clap_complete::env::EnvCompleter;
 use crate::app;
 use crate::config::{Config, State, Store, managed_keys_for_platform};
 use crate::error::{Error, Result};
-use crate::formats::ExportArgs;
+use crate::formats::{ExportArgs, ImportArgs};
 use crate::platform;
 use crate::secret::SecretCommand;
 use crate::shell::{self, ShellKind, ShellSnapshot};
@@ -159,7 +159,7 @@ pub enum Command {
         shell: ShellKind,
     },
     #[command(
-        about = "Import environment variables from a shell file",
+        about = "Import environment variables from a shell file, TOML, JSON or dotenv",
         arg_required_else_help = true
     )]
     Import {
@@ -213,19 +213,12 @@ pub enum ImportCommand {
         #[arg(long, help = "Print a structured JSON result")]
         json: bool,
     },
-    #[command(about = "Import an envup TOML config; replaces the current config by default")]
-    Toml {
-        #[arg(value_hint = clap::ValueHint::FilePath, help = "envup TOML config")]
-        path: PathBuf,
-        #[arg(long, help = "Keep local entries absent from the imported config")]
-        merge: bool,
-        #[arg(long, requires = "merge", help = "Overwrite conflicts when merging")]
-        force: bool,
-        #[arg(long, help = "Preview the import without writing")]
-        dry_run: bool,
-        #[arg(long, help = "Print a structured JSON result")]
-        json: bool,
-    },
+    #[command(about = "Import an envup TOML config")]
+    Toml(ImportArgs),
+    #[command(about = "Import JSON")]
+    Json(ImportArgs),
+    #[command(about = "Import literal dotenv assignments")]
+    Dotenv(ImportArgs),
 }
 
 impl Command {
@@ -250,10 +243,8 @@ impl Command {
 impl ImportCommand {
     fn json_output(&self) -> bool {
         match self {
-            Self::Fish { json, .. }
-            | Self::Bash { json, .. }
-            | Self::Zsh { json, .. }
-            | Self::Toml { json, .. } => *json,
+            Self::Fish { json, .. } | Self::Bash { json, .. } | Self::Zsh { json, .. } => *json,
+            Self::Toml(args) | Self::Json(args) | Self::Dotenv(args) => args.json,
         }
     }
 }

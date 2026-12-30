@@ -10,6 +10,7 @@ use crate::config::{
     validate_value,
 };
 use crate::error::{Error, Result};
+use crate::formats::{Format, ImportArgs};
 use crate::migrate::{ConfigImportMode, ImportShell};
 use crate::platform::Platform;
 use crate::redact::display_value;
@@ -131,45 +132,25 @@ pub fn execute(
             )))
         }
         Command::Import { command } => match command {
-            ImportCommand::Toml {
+            ImportCommand::Toml(args) => import_config(store, args, Format::Toml),
+            ImportCommand::Json(args) => import_config(store, args, Format::Json),
+            ImportCommand::Dotenv(args) => import_config(store, args, Format::Dotenv),
+            ImportCommand::Fish {
                 path,
-                merge,
-                force,
+                skip_path,
                 dry_run,
                 json,
-            } => {
-                let mode = match (merge, force) {
-                    (false, false) => ConfigImportMode::Replace,
-                    (true, false) => ConfigImportMode::Merge,
-                    (true, true) => ConfigImportMode::MergeForce,
-                    (false, true) => {
-                        return Err(Error::Message("--force requires --merge".to_owned()));
-                    }
-                };
-                import_toml(&path, store, mode, dry_run, json)
-            }
-            command => {
-                let (shell, path, skip_path, dry_run, json) = match command {
-                    ImportCommand::Fish {
-                        path,
-                        skip_path,
-                        dry_run,
-                        json,
-                    } => (ImportShell::Fish, path, skip_path, dry_run, json),
-                    ImportCommand::Bash {
-                        path,
-                        dry_run,
-                        json,
-                    } => (ImportShell::Bash, path, false, dry_run, json),
-                    ImportCommand::Zsh {
-                        path,
-                        dry_run,
-                        json,
-                    } => (ImportShell::Zsh, path, false, dry_run, json),
-                    ImportCommand::Toml { .. } => unreachable!(),
-                };
-                import_environment(shell, &path, store, skip_path, dry_run, json)
-            }
+            } => import_environment(ImportShell::Fish, &path, store, skip_path, dry_run, json),
+            ImportCommand::Bash {
+                path,
+                dry_run,
+                json,
+            } => import_environment(ImportShell::Bash, &path, store, false, dry_run, json),
+            ImportCommand::Zsh {
+                path,
+                dry_run,
+                json,
+            } => import_environment(ImportShell::Zsh, &path, store, false, dry_run, json),
         },
         Command::Export(args) => crate::formats::export(store, args),
         Command::Uninstall { shell, dry_run } => uninstall(store, platform, shell, dry_run),
@@ -238,30 +219,32 @@ fn raw_exit_code(code: Option<i32>) -> i32 {
     code.unwrap_or(1)
 }
 
-fn import_toml(
-    path: &Path,
-    store: &Store,
-    mode: ConfigImportMode,
-    dry_run: bool,
-    json: bool,
-) -> Result<Outcome> {
+fn import_config(store: &Store, args: ImportArgs, format: Format) -> Result<Outcome> {
+    let mode = match (args.merge, args.force) {
+        (false, false) => ConfigImportMode::Replace,
+        (true, false) => ConfigImportMode::Merge,
+        (true, true) => ConfigImportMode::MergeForce,
+        (false, true) => return Err(Error::Message("--force requires --merge".to_owned())),
+    };
+    let path = &args.path;
+    let preview = crate::migrate::transfer(path, store, mode, format, args.dry_run)?;
+    let label = format.name().to_ascii_uppercase();
     let mode_name = match mode {
         ConfigImportMode::Replace => "replace",
         ConfigImportMode::Merge => "merge",
         ConfigImportMode::MergeForce => "merge --force",
     };
-    if dry_run {
-        let preview = crate::migrate::preview_import_config(path, store, mode)?;
+    if args.dry_run {
         let ok = preview.conflicts.is_empty();
         let conflicts = preview
             .conflicts
             .iter()
             .map(|key| serde_json::json!({"key": key, "code": "import_conflict"}))
             .collect::<Vec<_>>();
-        if json {
+        if args.json {
             let output = serde_json::json!({
                 "schema": 1,
-                "format": "toml",
+                "format": format.name(),
                 "path": path.display().to_string(),
                 "mode": mode_name,
                 "dry_run": true,
@@ -283,11 +266,11 @@ fn import_toml(
         let mut diagnostics = String::new();
         for key in &preview.conflicts {
             diagnostics.push_str(&format!(
-                "Conflict: {key}; use --merge --force to overwrite it.\n"
+                "Conflict: {key}; resolve the local binding or value before importing.\n"
             ));
         }
         let message = format!(
-            "Would import TOML config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; no files changed.\n",
+            "Would import {label} config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; no files changed.\n",
             preview.added, preview.changed, preview.removed, preview.unchanged
         );
         let outcome = Outcome::plain(message).with_diagnostics(diagnostics);
@@ -298,25 +281,24 @@ fn import_toml(
         });
     }
 
-    let report = crate::migrate::import_config(path, store, mode)?;
-    if json {
+    if args.json {
         let output = serde_json::json!({
             "schema": 1,
-            "format": "toml",
+            "format": format.name(),
             "path": path.display().to_string(),
             "mode": mode_name,
             "dry_run": false,
             "ok": true,
-            "added": report.added,
-            "changed": report.changed,
-            "removed": report.removed,
-            "unchanged": report.unchanged,
+            "added": preview.added,
+            "changed": preview.changed,
+            "removed": preview.removed,
+            "unchanged": preview.unchanged,
         });
         return Ok(Outcome::plain(format!("{output}\n")));
     }
     Ok(Outcome::plain(format!(
-        "Imported TOML config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; run envup sync to apply it.\n",
-        report.added, report.changed, report.removed, report.unchanged
+        "Imported {label} config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; run envup sync to apply it.\n",
+        preview.added, preview.changed, preview.removed, preview.unchanged
     )))
 }
 

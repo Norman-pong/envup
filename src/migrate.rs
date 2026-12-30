@@ -140,9 +140,7 @@ pub fn preview_import_config(
     store: &Store,
     mode: ConfigImportMode,
 ) -> Result<ConfigImportPreview> {
-    let imported = parse_config_file(path)?;
-    let current = store.load_config()?;
-    Ok(config_import_plan(&current, &imported, mode, cfg!(windows)))
+    transfer(path, store, mode, crate::formats::Format::Toml, true)
 }
 
 pub fn import_config(
@@ -150,11 +148,27 @@ pub fn import_config(
     store: &Store,
     mode: ConfigImportMode,
 ) -> Result<ConfigImportPreview> {
-    let imported = parse_config_file(path)?;
-    let _lock = store.lock()?;
+    transfer(path, store, mode, crate::formats::Format::Toml, false)
+}
+
+pub(crate) fn transfer(
+    path: &Path,
+    store: &Store,
+    mode: ConfigImportMode,
+    format: crate::formats::Format,
+    dry_run: bool,
+) -> Result<ConfigImportPreview> {
+    let imported = match format {
+        crate::formats::Format::Toml => parse_config_file(path)?,
+        crate::formats::Format::Json => crate::formats::parse_json_file(path)?,
+        crate::formats::Format::Dotenv => crate::formats::parse_dotenv_file(path)?,
+    };
+    let _lock = (!dry_run).then(|| store.lock()).transpose()?;
     let current = store.load_config()?;
     let preview = config_import_plan(&current, &imported, mode, cfg!(windows));
-
+    if dry_run {
+        return Ok(preview);
+    }
     if let Some(key) = preview.conflicts.first() {
         return Err(import_conflict_error(&current, key, cfg!(windows)));
     }
