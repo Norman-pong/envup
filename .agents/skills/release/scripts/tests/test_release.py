@@ -68,7 +68,13 @@ class ReleaseStateTests(unittest.TestCase):
             "artifact_sha256": ARTIFACT,
             "regression_ok": True,
             "cleanup_ok": True,
-            "coverage": ["regression", "cleanup"],
+            "coverage": [
+                "regression",
+                "cleanup",
+                "native_credentials",
+                "secret_exec",
+                "credential_cleanup",
+            ],
             "gaps": gaps or [],
         }
         if platform == "windows":
@@ -195,6 +201,51 @@ class ReleaseStateTests(unittest.TestCase):
         del result["process_adapter"]
         with self.assertRaisesRegex(release.FlowError, "process adapter"):
             release.validate_platform_result(state, "windows", result)
+
+    def test_required_credential_evidence_cannot_be_missing_or_a_gap(self):
+        state = self.state()
+        for platform in release.PLATFORMS:
+            state["artifacts"][platform] = ARTIFACT
+            for item in ("native_credentials", "secret_exec", "credential_cleanup"):
+                with self.subTest(platform=platform, item=item):
+                    result = self.platform_result(platform)
+                    result["coverage"].remove(item)
+                    with self.assertRaisesRegex(release.FlowError, item):
+                        release.validate_platform_result(state, platform, result)
+                    result = self.platform_result(platform, [item])
+                    with self.assertRaisesRegex(release.FlowError, item):
+                        release.validate_platform_result(state, platform, result)
+
+    def test_published_050_evidence_still_valid_without_credentials(self):
+        state = release.new_state("0.5.0", SOURCE)
+        state["artifacts"]["windows"] = ARTIFACT
+        result = self.platform_result("windows", ["desktop_shellexecute_gui"])
+        result.update(version="0.5.0", coverage=["registry", "cleanup"])
+        self.assertEqual(
+            release.validate_platform_result(state, "windows", result), result["gaps"]
+        )
+
+    def test_public_skill_compatibility_and_private_examples(self):
+        root = MODULE_PATH.parents[4]
+        guide = root / "skills/envup/SKILL.md"
+        original = guide.read_text(encoding="utf-8")
+        current = release.package_version(root)
+        release.validate_public_skill(current, original)
+        legacy = "---\ncompatibility: Requires envup 0.5.0 or newer.\n---\nenvup status"
+        release.validate_public_skill("0.5.0", legacy)
+        with self.assertRaisesRegex(release.FlowError, "0.6.0"):
+            release.validate_public_skill(VERSION, legacy)
+        for example in (
+            "envup secret set",
+            "envup exec --secret",
+            "envup exec --prompt",
+            "envup exec --stdin-from",
+        ):
+            with self.subTest(example=example):
+                with self.assertRaisesRegex(release.FlowError, example):
+                    release.validate_public_skill(
+                        current, original.replace(example, "")
+                    )
 
     def test_source_drift_blocks_prepublication_record(self):
         state = self.state()

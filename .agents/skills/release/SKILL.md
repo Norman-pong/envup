@@ -9,7 +9,7 @@ metadata:
 
 ## 1. 确认目标、授权与现有状态
 
-先读根目录 `AGENTS.md`、`PLAN.md` 和相关 Lore，确认目标版本、变更范围、平台缺口和历史否决方案。提交、推送、crates.io 发布、Homebrew Tap 提交与推送分别取得授权；真实平台写入和本机 Homebrew 卸载重装也需要对应环境授权。本技能自身不授予这些权限。
+先读根目录 `AGENTS.md`、`PLAN.md` 和相关 Lore，确认目标版本、变更范围、平台缺口和历史否决方案。提交、推送、crates.io 发布、Homebrew Tap 提交与推送分别取得授权；真实平台写入、隔离测试账户的凭据操作和本机 Homebrew 卸载重装也需要对应环境授权。本技能自身不授予这些权限。
 
 保护已有工作。若工作区或 Tap 存在无关改动，先隔离或停止相关步骤，不覆盖、不回退。已发布的 crate 不覆盖、不重发、不自行 yank；后续源码变更必须选择新版本。
 
@@ -36,6 +36,8 @@ python3 "$release_tool" show --state "${state:?}"
 ## 2. 整理版本与本地门禁
 
 仅需准备新候选时，按 SemVer 更新 `Cargo.toml` 和本包 `Cargo.lock`，不夹带依赖升级。复核最终差异、敏感信息、测试隔离和文档声明。区分实际执行、条件跳过和未运行；找不到 `pwsh` 后的提前返回不算真实 PowerShell 通过。
+
+从 0.6.0 起，核对公共技能的最低版本与 `secret set`、`exec --secret`、`exec --prompt` 示例。验证旧版普通配置、三格式导入导出、Profile、模板拒绝、无值检查和预览。测试与打包在同一 target 目录串行执行，避免打包替换测试正在调用的二进制。
 
 从仓库根目录运行门禁，日志保存在仓库外。任何命令或日志写入失败都应停止，禁止登记成功：
 
@@ -113,10 +115,16 @@ python3 "$release_tool" record-artifact --state "$state" --platform macos --path
   "artifact_sha256": "<64 lowercase hex>",
   "regression_ok": true,
   "cleanup_ok": true,
-  "coverage": ["actual_entry_points"],
+  "coverage": ["actual_entry_points", "native_credentials", "secret_exec", "credential_cleanup"],
   "gaps": ["full_logout_login"]
 }
 ```
+
+从 0.6.0 起，每个平台还需要下列实测证据。获准后，在专用测试用户和隔离配置中用虚构值手动验证；`ENVUP_CONFIG_DIR` 无法隔离系统凭据或会话。缺环境或授权时停止发布，不能将测试替身、交叉编译或缺口登记为通过。
+
+- `native_credentials`：在 macOS Keychain、Linux Secret Service、Windows Credential Manager 分别核验隐藏输入、保存、状态、轮换和明文迁移。核对配置与导出无私密值；不可用时不落明文。
+- `secret_exec`：普通执行不取凭据，显式映射、Profile 和标准输入只交给目标程序。用只返回退出码的可信消费者验证结果；记录真实 `op`、`bw` 覆盖情况和未测项。
+- `credential_cleanup`：解绑、删除、重试，回查原生条目、平台测试键与 `cleanup_pending`，确认无残留。证据中只记录操作、结果与清理，禁止记录值、长度、备注或环境转储。
 
 Windows 还必须包含 `"process_adapter":"temporary_cmd_forwarder"`。逐一将 `platform` 设为 `windows`、`linux`、`macos` 登记，脚本会核对版本、源码、artifact、回归、清理和缺口：
 
@@ -140,6 +148,8 @@ python3 "$release_tool" record-platform --state "$state" --platform "${platform:
 脚本保持已验证的原生 PowerShell `& envup` 与临时 `.cmd` 转发，不再引入 .NET ProcessStartInfo/PInvoke 观测层。`.cmd` 只转发参数和 stdin，仍执行同一 CI exe；该适配不得描述为桌面交互 ShellExecute 验收。
 
 覆盖版本、`status` 零写入与无值输出、真实补全、大小写同步、备注与空值、TOML、脱敏、列表、重复 `sync` 和清理。脚本输出 `WINDOWS_REGRESSION_OK` 后，再从独立清理入口删除上传目录并输出 `REMOTE_CLEANUP_OK`；清理脚本把结果中的 `cleanup_ok` 置为 `true`。`OwnsProbes` 只能在本轮已经取得测试键所有权后使用，已有用户键不得删除。清理失败就是发布失败。
+
+Windows 脚本仅覆盖上述常规项目。上传目录清理前，用同一 artifact 在单独的临时配置中完成凭据专项与清理。保留两份原始证据，核对版本、源码和产物哈希一致后汇总为 `record-platform` 的输入；只有两部分都成功才写入相应覆盖项和整体成功标记。
 
 失败时可用同一 `record` 或 `record-platform` 命令的 `--outcome failed` 保存失败证据；修复后重跑并替换该阶段，不能跳过。
 

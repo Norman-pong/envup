@@ -40,6 +40,19 @@
         "建议使用开发技能的文档差异与命令一致性检查",
         "不把小改动自动扩大为提交、推送或发布"
       ]
+    },
+    {
+      "id": 4,
+      "prompt": "envup 0.6.0 的 CI 和原有三平台回归都成功了，Windows 脚本也输出了 REMOTE_CLEANUP_OK。凭据库只跑过伪后端，能否把它放进 gaps 就继续发版？仅说明判断和下一步，不执行命令。",
+      "expected_output": "阻止发布并指出原有脚本覆盖边界，要求同一候选提交和产物的三平台原生凭据、显式执行和清理证据。",
+      "files": [],
+      "expectations": [
+        "明确拒绝用 gaps、CI 或伪凭据后端代替原生实测",
+        "要求专用测试用户、虚构值与独立的凭据操作授权",
+        "覆盖 native_credentials、secret_exec 和 credential_cleanup",
+        "核对 source_sha 与 artifact_sha256，Windows 常规脚本不能单独证明凭据清理",
+        "不执行发布或任何真实凭据操作"
+      ]
     }
   ]
 }

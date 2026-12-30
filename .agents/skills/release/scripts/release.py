@@ -25,6 +25,7 @@ STAGES = (
     "documented",
 )
 PLATFORMS = ("windows", "linux", "macos")
+CREDENTIAL_COVERAGE = {"native_credentials", "secret_exec", "credential_cleanup"}
 CI_ARTIFACTS = {
     "windows": ("envup-windows-x86_64", "envup.exe"),
     "linux": ("envup-linux-x86_64", "envup"),
@@ -408,6 +409,12 @@ def validate_platform_result(state, platform, result):
         not isinstance(gap, str) or not GAP_RE.fullmatch(gap) for gap in gaps
     ):
         raise FlowError("platform gaps are invalid")
+    if version_key(state["version"]) >= (0, 6, 0):
+        missing = CREDENTIAL_COVERAGE - (set(coverage) - set(gaps))
+        if missing:
+            raise FlowError(
+                f"{platform} requires credential coverage: {','.join(sorted(missing))}"
+            )
     if (
         platform == "windows"
         and result.get("process_adapter") != "temporary_cmd_forwarder"
@@ -513,6 +520,32 @@ def validate_internal_skill(directory):
     validate_evals(evals, name)
 
 
+def validate_public_skill(current, public):
+    header = re.match(r"---\n(.*?)\n---\n", public, re.DOTALL)
+    compatibility = header and re.search(
+        r"^compatibility: Requires envup (\d+\.\d+\.\d+) or newer\.?$",
+        header[1],
+        re.MULTILINE,
+    )
+    if not compatibility or version_key(compatibility[1]) > version_key(current):
+        raise FlowError(
+            "public skill compatibility is missing or exceeds the package version"
+        )
+    if version_key(current) >= (0, 5, 0) and "envup status" not in public:
+        raise FlowError("public skill does not cover the status command")
+    if version_key(current) >= (0, 6, 0):
+        if version_key(compatibility[1]) < (0, 6, 0):
+            raise FlowError("public skill credential commands require envup 0.6.0")
+        for command in (
+            "secret set",
+            "exec --prompt",
+            "exec --secret",
+            "exec --stdin-from",
+        ):
+            if f"`envup {command} " not in public:
+                raise FlowError(f"public skill does not cover envup {command}")
+
+
 def preflight(repo, tools, clean):
     required = (
         "AGENTS.md",
@@ -532,13 +565,7 @@ def preflight(repo, tools, clean):
         validate_internal_skill(repo / ".agents/skills" / name)
     current = package_version(repo)
     public = (repo / "skills/envup/SKILL.md").read_text(encoding="utf-8")
-    compatibility = re.search(r"Requires envup (\d+\.\d+\.\d+) or newer", public)
-    if compatibility is None or version_key(compatibility.group(1)) > version_key(
-        current
-    ):
-        raise FlowError("public skill compatibility exceeds the package version")
-    if version_key(current) >= (0, 5, 0) and "envup status" not in public:
-        raise FlowError("public skill does not cover the status command")
+    validate_public_skill(current, public)
     for tool in tools:
         if shutil.which(tool) is None:
             raise FlowError(f"required tool is missing: {tool}")
