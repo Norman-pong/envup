@@ -105,6 +105,15 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Find potential plaintext credentials and rotation issues")]
+    Audit {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        fail_on_issues: bool,
+    },
+    #[command(about = "Check required variable names and credential metadata")]
+    Check(crate::inspection::CheckArgs),
     #[command(about = "Show synchronization status")]
     List {
         #[arg(long, help = "Show only synchronization issues")]
@@ -129,7 +138,12 @@ pub enum Command {
         dry_run: bool,
     },
     #[command(about = "Apply persistent config to the platform session")]
-    Sync,
+    Sync {
+        #[arg(long, help = "Preview changes without writing or revealing values")]
+        dry_run: bool,
+        #[arg(long, requires = "dry_run")]
+        json: bool,
+    },
     #[command(
         hide = true,
         about = "Print shell integration code without changing files (advanced)"
@@ -214,11 +228,16 @@ pub enum ImportCommand {
 impl Command {
     fn json_output(&self) -> bool {
         match self {
-            Self::Get { json, .. } | Self::Status { json, .. } | Self::List { json, .. } => *json,
+            Self::Get { json, .. }
+            | Self::Status { json, .. }
+            | Self::List { json, .. }
+            | Self::Sync { json, .. }
+            | Self::Diff { json, .. }
+            | Self::Audit { json, .. } => *json,
             Self::Exec(args) => args.json,
-            Self::Diff { json, .. } => *json,
-            Self::Profile { command } => command.json_output(),
+            Self::Check(args) => args.json,
             Self::Secret { command } => command.json_output(),
+            Self::Profile { command } => command.json_output(),
             Self::Import { command } => command.json_output(),
             _ => false,
         }
@@ -323,7 +342,7 @@ pub fn main_entry() -> i32 {
 fn run_normal(args: Vec<OsString>) -> i32 {
     let private = matches!(
         args.get(1).and_then(|s| s.to_str()),
-        Some("secret" | "exec" | "profile")
+        Some("secret" | "exec" | "check" | "profile")
     );
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
@@ -400,7 +419,7 @@ fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
     match cli.command {
         Command::Set { .. }
         | Command::Unset { .. }
-        | Command::Sync
+        | Command::Sync { .. }
         | Command::Secret {
             command: SecretCommand::Migrate { .. },
         } => {}

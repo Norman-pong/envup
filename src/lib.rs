@@ -4,6 +4,7 @@ pub mod config;
 mod credential;
 pub mod error;
 pub mod exec;
+pub mod inspection;
 pub mod migrate;
 pub mod platform;
 pub mod profile;

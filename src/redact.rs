@@ -53,9 +53,14 @@ fn push_escaped(output: &mut String, characters: impl Iterator<Item = char>) {
 }
 
 pub fn is_sensitive(config: &Config, key: &str, value: &str) -> bool {
-    if let Some(sensitive) = config.sensitive.get(key) {
-        return *sensitive;
-    }
+    config
+        .sensitive
+        .get(key)
+        .copied()
+        .unwrap_or_else(|| looks_sensitive(key, value))
+}
+
+pub(crate) fn looks_sensitive(key: &str, value: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     let sensitive_key = [
         "_KEY",

@@ -135,7 +135,10 @@ fn direct_migration_retains_shell_cleanup_across_login_restore() {
     )
     .unwrap_err();
     assert_eq!(error.code(), "secret_conflict");
-    let sync = Command::Sync;
+    let sync = Command::Sync {
+        dry_run: false,
+        json: false,
+    };
     let outcome = execute(sync, &store, &platform, true).unwrap();
     assert!(outcome.shell.unwrap().unset.contains("API_TOKEN"));
     assert!(store.load_state().unwrap().managed_keys.is_empty());
@@ -160,7 +163,10 @@ fn session_failure_is_recoverable_without_opening_the_vault() {
     let repaired = FakePlatform::default();
     repaired.set("API_TOKEN", "fixture-stale").unwrap();
     for _ in 0..2 {
-        let sync = Command::Sync;
+        let sync = Command::Sync {
+            dry_run: false,
+            json: false,
+        };
         let outcome = execute(sync, &store, &repaired, true).unwrap();
         assert!(outcome.shell.unwrap().values.is_empty());
         assert!(repaired.get("API_TOKEN").unwrap().is_none());

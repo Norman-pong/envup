@@ -102,6 +102,11 @@ pub fn execute(
         ),
         Command::Profile { command } => crate::profile::run(store, command),
         Command::Diff { left, right, json } => crate::profile::diff(store, &left, &right, json),
+        Command::Audit {
+            json,
+            fail_on_issues,
+        } => crate::inspection::audit(store, json, fail_on_issues),
+        Command::Check(args) => crate::inspection::check(store, args, &crate::credential::Native),
         Command::List {
             issues,
             json,
@@ -112,7 +117,11 @@ pub fn execute(
             env!("CARGO_PKG_VERSION")
         ))),
         Command::Setup { shell, dry_run } => setup(store, platform, shell, dry_run),
-        Command::Sync => sync(store, platform, shell_assisted, true),
+        Command::Sync {
+            dry_run: true,
+            json,
+        } => crate::inspection::sync_preview(store, platform, json),
+        Command::Sync { .. } => sync(store, platform, shell_assisted, true),
         Command::Init { shell: kind } => {
             let completions = crate::cli::completion(kind)?;
             Ok(Outcome::plain(shell::integration_with_completions(
@@ -1352,6 +1361,10 @@ fn match_status(desired: Option<&str>, actual: Option<&OsStr>) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    const SYNC: Command = Command::Sync {
+        dry_run: false,
+        json: false,
+    };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -1816,7 +1829,7 @@ pub(crate) mod tests {
         std::fs::write(&source, "version = 1\n\n[variables]\nNEW = \"fresh\"\n").unwrap();
         crate::migrate::import_config(&source, &store, crate::migrate::ConfigImportMode::Replace)
             .unwrap();
-        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
         let values = platform.values.lock().unwrap();
         assert!(!values.contains_key("OLD"));
         assert_eq!(values["NEW"], "fresh");
@@ -1860,7 +1873,7 @@ pub(crate) mod tests {
             assert_eq!(listing["variables"].as_array().unwrap().len(), 1);
             assert_eq!(listing["variables"][0]["key"], new);
 
-            let outcome = execute(Command::Sync, &store, &platform, true).unwrap();
+            let outcome = execute(SYNC, &store, &platform, true).unwrap();
 
             assert_eq!(
                 platform.get(new).unwrap().as_deref(),
@@ -1887,7 +1900,7 @@ pub(crate) mod tests {
         config.variables.remove("OLD");
         store.save_config(&config).unwrap();
 
-        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
         assert!(!platform.values.lock().unwrap().contains_key("OLD"));
         assert!(!store.load_state().unwrap().managed_keys.contains("OLD"));
     }
@@ -1926,8 +1939,8 @@ pub(crate) mod tests {
         let store = Store::new(Paths::from_root(directory.path()));
         let platform = FakePlatform::default();
         execute(set_command("EMPTY", ""), &store, &platform, true).unwrap();
-        execute(Command::Sync, &store, &platform, true).unwrap();
-        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
         assert_eq!(platform.values.lock().unwrap()["EMPTY"], "");
         assert_eq!(store.load_config().unwrap().variables["EMPTY"], "");
         assert!(!store.load_state().unwrap().dirty);
@@ -1957,7 +1970,7 @@ pub(crate) mod tests {
         assert!(store.load_state().unwrap().managed_keys.contains("OLD"));
         assert!(platform.values.lock().unwrap().contains_key("OLD"));
 
-        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
         assert!(!platform.values.lock().unwrap().contains_key("OLD"));
         assert!(!store.load_state().unwrap().dirty);
     }
@@ -1970,7 +1983,7 @@ pub(crate) mod tests {
         platform.fail("install");
         assert!(execute(set_command("A", "1"), &store, &platform, true).is_err());
         platform.failures.lock().unwrap().clear();
-        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
         assert!(!store.load_state().unwrap().dirty);
     }
 
@@ -2613,7 +2626,7 @@ pub(crate) mod tests {
         assert!(store.load_state().unwrap().dirty);
 
         platform.failures.lock().unwrap().clear();
-        execute(Command::Sync, &store, &platform, true).unwrap();
+        execute(SYNC, &store, &platform, true).unwrap();
         assert!(!store.load_state().unwrap().dirty);
     }
 

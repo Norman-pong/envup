@@ -439,6 +439,49 @@ CURRENT=3
     }
 
     #[test]
+    fn previews_bypass_shell_evaluation_and_keep_stdout() {
+        for (program, kind, flags) in [
+            ("bash", ShellKind::Bash, &["--noprofile", "--norc"][..]),
+            ("fish", ShellKind::Fish, &["--no-config"]),
+            ("zsh", ShellKind::Zsh, &["-f"]),
+        ] {
+            if !available(program) {
+                continue;
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(Paths::from_root(directory.path().join("config")));
+            let mut config = Config::default();
+            config
+                .variables
+                .insert("ENVUP_PREVIEW_TOKEN".into(), "fixture-private".into());
+            store.save_config(&config).unwrap();
+            let script = format!(
+                "{}\nenvup sync --dry-run --json\nenvup secret migrate ENVUP_PREVIEW_TOKEN --dry-run\nenvup secret list --json\n",
+                integration(kind)
+            );
+            let output = Command::new(program)
+                .args(flags)
+                .arg("-c")
+                .arg(script)
+                .env("HOME", directory.path())
+                .env("ENVUP_CONFIG_DIR", store.paths().root())
+                .env("PATH", isolated_path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let mut lines = text.lines();
+            let sync: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert_eq!(sync["set"][0], "ENVUP_PREVIEW_TOKEN");
+            assert!(text.contains("Would store and verify ENVUP_PREVIEW_TOKEN"));
+            assert!(text.contains("\"secrets\":[]"));
+            assert!(!text.contains("fixture"));
+            assert_eq!(store.load_config().unwrap(), config);
+            assert!(!store.paths().state_file().exists());
+        }
+    }
+
+    #[test]
     fn startup_payload_unsets_only_previously_managed_keys() {
         let directory = tempfile::tempdir().unwrap();
         let config_dir = directory.path().join("config");

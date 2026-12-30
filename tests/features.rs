@@ -16,6 +16,7 @@ fn missing_secret_blocks_launch_and_previews_never_create_a_store() {
     let root = tmp.path().join("absent");
     for args in [
         &["secret", "list", "--json"][..],
+        &["audit", "--json"],
         &["exec", "--dry-run", "--prompt", "ONE_TIME", "--", "demo"],
     ] {
         envup(&root).args(args).assert().success();
@@ -65,6 +66,78 @@ fn profile_diff_and_preview_are_value_free() {
         .assert()
         .success()
         .stdout(predicate::str::contains("fixture-").not());
+}
+
+#[test]
+fn ordinary_checks_and_migration_preview_are_value_free_and_do_not_create_locks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let config = "version = 1\n[variables]\nAPI_TOKEN='fixture-plaintext'\nEMPTY=''\n[sensitive]\nAPI_TOKEN=false\n[notes]\nAPI_TOKEN='fixture-note'\n[secrets.OLD]\nsource='op://fixture/item/field'\nexpires='2000-01-01'\n";
+    fs::write(root.join("config.toml"), config).unwrap();
+    fs::write(
+        root.join("state.toml"),
+        "version = 1\nmanaged_keys = ['STALE']\n",
+    )
+    .unwrap();
+    for (args, exit, expected) in [
+        (&["sync", "--dry-run", "--json"][..], 0, "STALE"),
+        (
+            &["secret", "migrate", "API_TOKEN", "--dry-run"],
+            0,
+            "API_TOKEN",
+        ),
+        (
+            &["audit", "--fail-on-issues", "--json"],
+            3,
+            "possible_plaintext_secret",
+        ),
+        (&["check", "EMPTY", "--json"], 0, "configured"),
+        (&["check", "MISSING", "--json"], 3, "missing"),
+        (&["check", "--secret", "OLD", "--json"], 3, "expired"),
+        (&["secret", "list", "--json"], 0, "expired"),
+    ] {
+        envup(root)
+            .args(args)
+            .assert()
+            .code(exit)
+            .stdout(predicate::str::contains(expected))
+            .stdout(predicate::str::contains("fixture").not())
+            .stderr(predicate::str::contains("fixture").not());
+    }
+    for args in [
+        &["get", "OLD", "--reveal"][..],
+        &["exec", "--secret", "OLD", "--", "never-run"],
+        &["exec", "--clean", "--keep", "OLD", "--", "never-run"],
+        &["secret", "set", "KEY", "fixture-forbidden"],
+        &["secret", "set", "KEY", "--stdin", "--confirm"],
+        &[
+            "exec",
+            "--secret",
+            "KEY=fixture-forbidden",
+            "--",
+            "never-run",
+        ],
+        &[
+            "exec",
+            "--secret",
+            "KEY=FIXTURE_FORBIDDEN",
+            "--",
+            "never-run",
+        ],
+    ] {
+        envup(root)
+            .args(args)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("fixture").not())
+            .stderr(predicate::str::contains("FIXTURE_FORBIDDEN").not());
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("config.toml")).unwrap(),
+        config
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
 }
 
 #[cfg(unix)]
@@ -117,6 +190,10 @@ fn external_credentials_are_read_once_only_after_preflight_for_the_requested_chi
             .success()
             .stdout(predicate::str::contains("fixture").not());
     }
+    invoke(&["check", "--profile", "dev", "--json"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("unknown"));
     for opts in [
         &["--profile", "dev", "--require", "ABSENT"][..],
         &["--profile", "dev", "--env", "TOKEN=fixture-conflict"],
