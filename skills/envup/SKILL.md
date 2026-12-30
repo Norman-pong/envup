@@ -1,55 +1,33 @@
 ---
 name: envup
-description: Install and use envup for persistent user environment variables. Use for setup, set/get, exec, sync, and recovery; not for project-only .env files.
+description: Use envup to manage persistent user environment variables, store private credentials, run a trusted command with selected variables or profiles, and diagnose or recover synchronization.
 license: MIT
-compatibility: Requires envup 0.5.0 or newer.
+compatibility: Requires envup 0.6.0 or newer.
 ---
 
 # envup
 
-Manage persistent environment variables for the current user. Use the project's own configuration mechanism for project-only variables.
+Use the project's own configuration for project-only `.env` files. Keep user-wide changes, credential access, and the program receiving a value within the user's authorization.
 
-## Check the environment
+## Start with a read-only check
 
-1. Locate envup with `command -v envup` on Unix or `Get-Command envup` in PowerShell.
-2. Run `envup --version` and require 0.5.0 or newer.
-3. For a strict no-write check, run `envup status --json` or `envup status KEY --json`. It reports state without values or notes and does not create config, state, directories, or lock files. Do not substitute `envup list`: its store lock may create the configuration directory and `.lock`.
-4. When initialization needs inspection, run `envup setup --dry-run`; it previews initialization without creating files or changing the platform.
+Locate envup with `command -v envup` or PowerShell `Get-Command envup`. Verify `envup --version` (0.6.0+). Offer `brew install norman-pong/tap/envup` or `cargo install envup` when available. Get authorization before installing or upgrading, then recheck the version.
 
-If envup is missing, offer `brew install norman-pong/tap/envup` or `cargo install envup`. Do not install or upgrade without authorization. If the shell is unclear, ask rather than inspecting unrelated variables.
+Use `envup status KEY --json` for an ordinary key, `envup secret list --json` for private names, or `envup secret status KEY --json` for credential metadata. These omit values and notes and create no store files. Avoid `list` for strict no-write checks: it may create a lock.
 
-A request to set a variable does not by itself authorize setup. If the preview shows missing initialization, explain its effects and obtain setup authorization first.
+## Choose the scope
 
-## Set and get
+- **One command:** `envup exec --prompt API_TOKEN -- program` lets the user type a private value in a hidden terminal prompt. For plain overrides use `--env MODE=dev`. Use `--clean --keep PATH --only EDITOR` to limit inheritance and select ordinary keys. `--dry-run --json` previews targets without prompting or launching.
+- **Reusable credential:** Have the user run `envup secret set API_TOKEN --confirm` interactively, or use `--stdin` with an authorized protected pipe. Never put the value in chat, arguments, notes, `--env`, or an export. If the system store is unavailable, stop. Ordinary `set --stdin` persists plaintext.
+- **Trusted consumer:** `envup exec --secret TOKEN=API_TOKEN -- program` maps a registered name. `envup exec --stdin-from API_TOKEN -- program` supplies exact bytes. Plain `exec` reads no credentials. `--profile dev` opts into all bindings; inspect targets with `envup profile show dev --json`. The child can log or forward what it receives.
+- **Ordinary persistent key:** Preview initialization with `envup setup --dry-run`. Setting a key does not authorize setup. Only when needed and authorized, run `envup setup` and restart the terminal. Use `envup set EDITOR nvim`, `envup get EDITOR`, or `envup unset EDITOR`. A successful set needs no extra sync.
 
-When setup is authorized and required, run `envup setup`; add `--shell fish|bash|zsh|powershell` only when an explicit choice is needed. Restart the terminal after setup.
+## Verify and recover
 
-```sh
-envup set EDITOR nvim
-envup get EDITOR
-envup unset EDITOR
-envup exec -- command
-```
+For ordinary keys, distinguish configuration, current shell, and user session. A direct binary cannot update its parent. Verify a non-secret in a fresh terminal with `printenv EDITOR` or `$env:EDITOR`. Existing applications may need restarting. A preview or one child cannot prove global synchronization.
 
-A successful `set` writes the authoritative config and platform session; do not add a routine `sync`. Through shell integration it also updates the invoking shell, but direct binary invocation cannot update its parent. Restart affected applications that have not inherited or refreshed the new value.
+For plaintext risk use `envup audit --json`. Preview `envup secret migrate API_TOKEN --dry-run` before authorized migration. Old processes, history and backups may retain plaintext; recommend rotation. `get --reveal` cannot retrieve a private value.
 
-`get` reads the config and masks sensitive values by default. It proves the stored value, not every process's view. `exec` supplies authoritative values to one child without changing persistent state; its success likewise does not prove every existing application was updated. For a non-secret like `EDITOR`, verify the user-facing result in a new terminal with `printenv EDITOR` on Unix or `$env:EDITOR` in PowerShell, without wrapping that check in `envup exec`.
+Report partial failures by target. Keep the same user and configuration. For imports, drift or interrupted session updates, preview `envup sync --dry-run --json`, fix the cause, then run authorized `envup sync` in an integrated shell. Recheck status for `recovery_pending=false`, `integration.ok=true`, and expected session state. After authorized `envup secret cleanup`, verify `cleanup_pending=false` with `envup secret list --json`.
 
-For secrets, use `envup set API_TOKEN --stdin` and supply the value through a protected input channel. Do not echo a real secret into a command. Prefer `exec` for consumers and use `get --reveal` only when the user explicitly requires the exact value.
-
-## Recover
-
-Use `sync` after manual config edits, imports, drift, or incomplete operations, not after every `set`. It reapplies desired state and is idempotent. For `setup`, `set`, and `sync`, treat any nonzero exit as incomplete.
-
-For a partial failure, report completed and uncompleted targets. Keep the same configuration and user context for diagnosis and recovery; separate authorization is required for additional setup, config, or permission changes. Start with `envup status KEY --json`. When detailed diagnostic access is authorized, use `envup list --issues --json`; read only the relevant status fields and do not copy raw JSON, values, user notes, or diagnostics into the response.
-
-Fix the reported cause, run authorized `envup sync`, then repeat `envup status KEY --json`. Require `recovery_pending=false`, `integration.ok=true`, and the expected session states. Report any remaining shell/process issues rather than hiding them; the agent's own process may still need a restart.
-
-## Safety
-
-- Do not dump the environment or use `envup export` for diagnosis.
-- Treat `config.toml` as authoritative; do not edit generated shell or platform files instead.
-- `ENVUP_CONFIG_DIR` isolates configuration only, not platform writes.
-- Do not describe dry-run output, a stored value, or one child process as proof of full synchronization.
-
-For imports, exports, JSON output, and platform details, see the [envup documentation](https://github.com/Norman-pong/envup#commands).
+Never dump the environment, export for diagnosis, or quote raw diagnostics. `config.toml` is authoritative. `ENVUP_CONFIG_DIR` isolates files only; platform and credential writes are real. See [commands](https://github.com/Norman-pong/envup#commands).
