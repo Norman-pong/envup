@@ -2,7 +2,11 @@
 
 更新时间：2026-12-30
 
-当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；0.5.0 已发布到 crates.io 和 Homebrew Tap。0.5.0 新增通用 envup Agent Skill 与零写入、无值的 `status [KEY] [--json]`；公共 Skill 的默认发现与通用安装已在 CI 验收，内部发布技能不进入公共发现。发布源码提交 `1277e73` 对应 CI run `52048017822`，Skill 以及 macOS 26 arm64、Ubuntu 22.04、Windows 的格式、Clippy、测试、release 构建和产物上传全部通过；macOS 本机 144 项测试、格式、Clippy 与 release 构建也通过。此前 macOS 15 任务两次未分配 runner，macOS 14 已于 2026-11-02 退役，相关候选 run 均未作为发布依据；最终 macOS 26 arm64 任务实际执行并通过架构断言。
+当前阶段：0.6.0 本地开发与验收，尚未发布。新增系统凭据存储、按需执行、显式 Profile、三格式转换、无值预览与检查、审计和模板。沿用版本 1 配置，旧配置缺省私密绑定与 Profile 均为空。使用新字段后应统一升级二进制和 Shell 集成。真实凭据库、外部提供方、三平台会话与清理仍需按本版候选提交和产物取得证据。
+
+### 历史发布与验收
+
+0.5.0 已发布到 crates.io 和 Homebrew Tap。0.5.0 新增通用 envup Agent Skill 与零写入、无值的 `status [KEY] [--json]`；公共 Skill 的默认发现与通用安装已在 CI 验收，内部发布技能不进入公共发现。发布源码提交 `1277e73` 对应 CI run `52048017822`，Skill 以及 macOS 26 arm64、Ubuntu 22.04、Windows 的格式、Clippy、测试、release 构建和产物上传全部通过；macOS 本机 144 项测试、格式、Clippy 与 release 构建也通过。此前 macOS 15 任务两次未分配 runner，macOS 14 已于 2026-11-02 退役，相关候选 run 均未作为发布依据；最终 macOS 26 arm64 任务实际执行并通过架构断言。
 
 WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `20abd835ce96c28f9cc4aa5fde5cb75868f291ee5051fdcbb9147f9e7eb31fe4`，复用上一轮成功的临时 `.cmd` 转发与补全 completer 适配，执行同一 CI exe。真实回归覆盖三种版本调用、`status` 零写入、单键与无值输出、`TabExpansion2` 补全、注册表、当前进程、TOML、备注、空值、脱敏、列表和重复 sync，输出 `WINDOWS_REGRESSION_OK` 与 `REMOTE_CLEANUP_OK`；默认 envup 配置、注册表测试键和上传目录均无残留，未将其记为桌面交互 ShellExecute 验收。crates.io 官方索引全新 `CARGO_HOME` 安装、API checksum 与静态源包 SHA-256 `c07a78f99133520a84c64976ea85907129ba138633441d9c49fa681336e58f56` 核对通过；Tap 提交 `3466515` 已推送，卸载本机 Homebrew 包后执行远端 formula 的实际源码安装、`brew test`、版本与 `status --help` 检查通过；livecheck 在提交前已显示 `0.5.0 ==> 0.5.0`。
 
@@ -18,7 +22,7 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 
 ## 1. 项目定位
 
-envup 是一个本地、跨平台的用户环境变量同步工具。它用一份持久配置管理目标状态，并将变更同步到当前 shell 和操作系统用户会话。
+envup 是一个本地、跨平台的用户环境变量管理工具。普通变量同步到当前 shell 和操作系统用户会话；私密值按显式选择交给本次子进程。
 
 一句话定位：
 
@@ -39,7 +43,7 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 - 不修改任意已经运行的普通进程；普通进程只能继承启动时的环境。
 - 不管理系统级环境、其他用户环境或需要管理员权限的配置。
 - 不做项目目录级环境切换；这类需求交给 mise、direnv 等工具。
-- 不做云端同步、密钥托管或加密 secrets 服务。
+- 不自建凭据加密、密钥托管或云同步服务。外部凭据通过用户已有的 1Password 或 Bitwarden CLI 只读访问。
 - 不提供 PATH 拼接、去重等特殊操作；PATH 仅作为普通变量处理。
 - 未经用户运行 `setup`、显式求值 `init` 或自行编辑配置，不修改 shell 启动文件。
 
@@ -48,25 +52,36 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 | 命令 | 行为 |
 | --- | --- |
 | `envup set KEY VALUE [--note TEXT]` | 写入持久配置并同步系统会话；通过 shell 集成更新当前 shell；省略备注时保留原备注 |
-| `envup set KEY --stdin [--note TEXT]` | 从标准输入读取单个值，避免敏感值出现在命令参数中 |
+| `envup set KEY --stdin [--note TEXT]` | 从标准输入读取普通值，仍会明文持久化并同步到用户会话 |
 | `envup set KEY --note TEXT` | 只更新已有变量的备注，不重写变量值或平台会话；空备注清除 |
 | `envup unset KEY` | 从配置、当前 shell 和系统会话删除；同时删除显示策略和备注；操作幂等，无需 `--force` |
 | `envup get KEY [--json] [--reveal]` | 从权威配置读取单键；默认脱敏，`--reveal` 输出无附加换行的原始值 |
 | `envup status [KEY] [--json]` | 零写入查询配置、当前进程、平台会话、集成和恢复状态；不输出值或备注，不创建目录或锁文件；指定键时 `issues` 只覆盖该键及全局集成/恢复状态 |
-| `envup exec -- COMMAND [ARGS...]` | 用权威配置覆盖子进程环境并清理陈旧受管键，不写父 shell 或平台状态 |
+| `envup secret set KEY [--confirm 或 --stdin]` | 默认隐藏输入，可二次确认或从受保护的非终端管道读取，禁止私密值位置参数 |
+| `envup secret link KEY REFERENCE` | 登记只读外部引用，不在登记时取值 |
+| `envup secret list` / `envup secret status [KEY]` | 离线列表或可用性查询，可用 `--json`；只显示名称、提供方、状态、日期和清理提示 |
+| `envup secret migrate KEY [--dry-run]` | 将普通变量迁移到系统凭据库，核对后清理明文与会话 |
+| `envup secret unset KEY` / `envup secret cleanup` | 删除本地凭据或解除外部引用；重试未完成的凭据清理 |
+| `envup exec [OPTIONS] -- COMMAND [ARGS...]` | 按本次请求构建子进程环境，可选择普通变量、Profile、私密映射和 stdin 来源 |
+| `envup profile create/list/show/set/bind/unset/delete` | 管理显式选择的普通值与私密别名映射，不自动按目录切换 |
+| `envup diff LEFT RIGHT [--json]` | 比较两组目标，只显示名称、不同或缺失侧 |
+| `envup check [KEYS...] [--secret KEY] [--profile NAME] [--json]` | 检查配置依赖与凭据元数据；缺失、过期或未确认时退出 3 |
+| `envup audit [--json] [--fail-on-issues]` | 检查潜在明文、到期提醒和待清理状态；指定失败选项时有发现退出 3 |
 | `envup list [--issues] [--json] [--fail-on-issues]` | 列出受管变量一致性；`--fail-on-issues` 在发现问题时返回 3 |
 | `envup setup` | 检测 shell，安装启动集成并执行首次平台同步；重复执行幂等 |
 | `envup setup --shell SHELL` | 显式选择 Fish、Bash、Zsh 或 PowerShell，覆盖 `$SHELL` 检测 |
 | `envup setup --dry-run` | 展示启动文件和平台操作，不创建目录、锁文件或任何集成 |
 | `envup sync` | 以配置为目标状态重放同步，安装或修复平台集成，并清理已知的陈旧变量 |
+| `envup sync --dry-run [--json]` | 预览写入和删除的键名与集成计划，不执行平台操作 |
 | `envup init SHELL` | 高级入口：输出 shell 集成代码，不写文件；从主命令帮助隐藏 |
 | `envup import fish [--skip-path] [--dry-run] [--json] PATH` | 从旧 Fish 环境文件导入持久配置；不执行或 source 原文件；`--skip-path` 显式跳过独立 PATH 操作并逐行警告 |
 | `envup import bash [--dry-run] [--json] PATH` / `envup import zsh [--dry-run] [--json] PATH` | 从 Bash/Zsh 文件导入字面 `export KEY=VALUE`；不执行或 source 原文件 |
-| `envup export` | 将完整权威配置以 TOML 写到标准输出，包含原始值、显示策略和备注，不包含运行状态 |
-| `envup import toml [--merge] [--force] [--dry-run] [--json] PATH` | 默认完整替换权威配置；`--merge` 保留本地独有项并拒绝冲突，`--merge --force` 覆盖冲突；只写配置，之后运行 `sync` |
+| `envup export [--format FORMAT] [--redacted 或 --keys-only]` | 默认明文导出普通变量；支持 TOML、JSON、dotenv 和不可恢复的模板 |
+| `envup import FORMAT [--merge] [--force] [--dry-run] [--json] PATH` | 三格式默认替换普通变量及其元数据；保留本地凭据、Profile 和运行状态，之后运行 `sync` |
+| `envup template NAME` | 输出 docker、github、openai、postgres、ssh 中指定的空值样例 |
 | `envup uninstall [--shell SHELL] [--dry-run]` | 移除 envup 拥有的 Shell/平台集成并清除受管会话变量，保留 `config.toml`，失败后幂等重试 |
 
-首版只保留上述命令和必要的全局 `--help`、`--version`。交互式 TUI、远程同步、profile 切换和插件系统不在首版范围内。
+交互式 TUI、远程同步、隐式 Profile 切换和插件系统不在本版范围内。
 
 ### 命令语义
 
@@ -78,7 +93,8 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 - 直接调用二进制无法修改父 shell。没有 shell 包装时，其余目标仍执行，并明确提示当前 shell 未更新。
 - `list` 默认表格只展示脱敏目标值和用户备注；正常时不重复显示所有目标的 `ok`，存在异常或指定 `--issues` 时展开 `SHELL`、`SESSION` 和同步诊断。`--json` 始终包含完整状态并使用带版本的 schema，`--fail-on-issues` 发现问题时返回 3。
 - `get` 只读取权威配置；空值与缺失严格区分，默认脱敏，`--reveal` 不附加换行且必须显式指定。
-- `exec` 只修改子进程环境，配置覆盖继承值并清除已不受管的旧键；命令参数按操作系统参数传递，不经过 shell 拼接，子进程退出状态返回调用者。
+- `exec` 默认继承父环境，应用全局普通值，移除陈旧受管键和同名私密键。`--clean` 从空环境开始，`--keep` 只与它配合；`--only` 选择全局普通值，显式 `--profile` 和 `--env` 依次覆盖普通值。`--require` 检查最终目标名称。
+- 只有 `--secret [TARGET=]SOURCE`、`--stdin-from SOURCE` 和显式 Profile 绑定会为子进程取凭据；同一来源只取一次。`--prompt TARGET` 隐藏输入且不保存。目标冲突、缺失、过期或取值失败时不启动子进程。`--dry-run [--json]` 不取值、不提示、不启动。命令参数按操作系统参数传递，保留子进程退出状态。
 - `get --json`、`status --json`、`list --json` 和导入 dry-run JSON 提供稳定机器错误码，警告进入结构化 `warnings`，不混入表格。
 - `status` 使用无值 schema，区分 `process` 与平台 `session`；已有锁在整个观察期间持有共享读锁，无锁时在平台读取后再次检查并在必要时加锁重读，不创建任何存储文件。诊断详情仍由 `list` 提供，配置与状态解析错误只报告路径、字节位置和 schema 提示，不回显标量内容。
 
@@ -86,7 +102,7 @@ envup 是一个本地、跨平台的用户环境变量同步工具。它用一�
 
 1. 第一阶段提供 `status [KEY] --json`，用零写入、无值的单键状态替代初检中的环境转储和全量列表。
 2. 第二阶段评估 `setup`、`set`、`unset`、`sync --json` 的逐目标结构化结果，明确保存、应用、进程可见性和重启要求。
-3. 后续按真实需求评估无回显秘密输入；不为了让 Agent 少一步而自动扩大 setup 或平台写入授权。
+3. 0.6.0 引导用户直接完成隐藏输入。公共技能只提供必要命令与恢复提示，安装、初始化、凭据操作和接收值的目标程序均需在授权范围内。
 
 ## 3. 状态模型与文件布局
 
@@ -117,16 +133,16 @@ version = 1
 
 [variables]
 EDITOR = "nvim"
-API_TOKEN = "replace-with-a-real-value"
+TEAM_ID = "demo"
 
 [sensitive]
-API_TOKEN = true
+TEAM_ID = true
 
 [notes]
 EDITOR = "默认编辑器"
 ```
 
-- `variables` 是目标环境变量的唯一权威来源。
+- `variables` 是普通同步变量的唯一权威来源。`secrets` 只存 `native:<32 位小写十六进制 ID>`、`op://vault/item/field` 或 `bw://UUID` 引用与可选非秘密备注、过期和轮换日期。`profiles` 存普通明文与目标到私密名称的绑定。
 - `sensitive` 是显示策略，不是另一份变量存储；显式设置优先于名称和值启发式判断。
 - `notes` 是可选用户备注，只能引用受管键；备注不是环境值，不参与 Shell 或平台同步。
 - 配置必须原子替换，临时文件与目标文件位于同一文件系统。
@@ -143,6 +159,7 @@ EDITOR = "默认编辑器"
 - 新变量即使写入后崩溃，也会因存在于配置中而在下次同步。
 - 已删除变量只有在所有必要目标确认清除后，才从状态中移除。
 - 不扫描或删除不属于上述并集的用户变量。
+- `credential_cleanup` 只记录可能待删除的原生条目 ID。清理在锁内对照配置排除活跃引用；卸载前必须完成此项清理。
 
 ### 派生文件
 
@@ -154,7 +171,7 @@ EDITOR = "默认编辑器"
 
 ## 4. 同步与失败恢复
 
-一次变更按以下顺序执行：
+普通变量变更按以下顺序执行：
 
 1. 校验名称、值、命令参数和配置版本。
 2. 获取用户级锁，串行化配置和状态变更。
@@ -173,6 +190,8 @@ EDITOR = "默认编辑器"
 - 错误信息不得回显敏感值，外部命令错误需脱敏后保留退出状态和目标信息。
 
 `sync` 必须可重复执行，重复执行不得重复安装 LaunchAgent、扩大文件、追加重复配置或改变已一致变量的值。
+
+私密写入先登记清理 ID，再写系统凭据库并回读核对，最后切换绑定并删除旧条目。失败时保留可恢复记录，使用 `secret cleanup` 重试。迁移在确认新凭据后移除原明文、备注和显示策略，清理平台与集成 Shell。直接执行时保留待清键，登录恢复不能提前消费交互式 Shell 的清理任务。`sync` 和登录恢复均不取凭据。已运行进程、历史和备份可能仍有原值，应轮换。
 
 ## 5. Shell 集成
 
@@ -210,7 +229,7 @@ envup init powershell
 
 - 调用真实二进制并保留退出状态。
 - 在启动时从权威配置加载变量。
-- 在 `set`、`unset`、`sync` 成功后更新父 shell。
+- 在 `set`、`unset`、`sync` 和 `secret migrate` 成功后更新父 shell。预览直接输出，不进入求值协议。
 - 对 Fish、Bash、Zsh 和 PowerShell 分别使用严格的参数引用与值编码。
 - 将命令替换、引号、反引号、美元符号、空格、换行和 Unicode 视为数据，而非脚本。
 
@@ -250,7 +269,8 @@ envup init powershell
 - `list`、错误、诊断和同步摘要不显示完整敏感值，不泄露敏感值的实际长度；`list` 仅对超过 8 个字符的敏感值保留前后各 4 个字符，中间使用固定 `****`，更短的值完全遮盖。
 - `list` 表头下方显示分隔线，各列按终端显示宽度对齐，非敏感值也限制显示宽度，控制字符安全转义。
 - 不记录 shell 载荷中的真实敏感值，不把真实用户配置用于测试快照。
-- `set --stdin` 是敏感值的推荐输入方式；普通参数方式仍需在文档中提示 shell 历史和进程列表风险。
+- 私密值使用 `secret set` 或一次性 `exec --prompt`，不可用时禁止回落为普通明文。系统库为 macOS Keychain、Linux Secret Service、Windows Credential Manager。外部引用只调用固定参数的 `op` 或 `bw`，限制时间和输出量。
+- `--expires YYYY-MM-DD` 从该 UTC 日期起阻止使用，提前七天提醒；`--rotate-after DAYS` 只提醒。普通 `get --reveal`、导出、恢复、补全与无值检查不解析私密值。
 
 ## 8. 建议代码结构
 
@@ -260,6 +280,13 @@ src/
   cli.rs                  clap 命令定义
   app.rs                  set/unset/list/sync 用例编排
   config.rs               配置、状态、校验和原子持久化
+  credential.rs           系统库与外部提供方适配
+  secret.rs               私密输入、元数据和命令分派
+  secret/transaction.rs   写入、迁移、轮换和清理
+  exec.rs                 子进程计划、预检与执行
+  profile.rs              变量组、映射和差异
+  inspection.rs           检查、审计和同步预览
+  formats.rs              格式转换和模板
   redact.rs               敏感信息判断与显示
   shell/
     mod.rs                shell 集成统一接口
@@ -272,7 +299,7 @@ src/
     macos.rs
     linux.rs
     windows.rs
-  migrate.rs              受限 Fish 配置导入
+  migrate.rs              Shell 字面量导入与配置合并
 tests/
   cli.rs
   sync.rs
@@ -296,7 +323,7 @@ tests/
 
 `import bash` 和 `import zsh` 仅支持字面 `export KEY=VALUE`，允许无引号、单引号、双引号和行尾注释；变量或命令展开、shell 操作符、重定向及未引号包裹的模式语法必须拒绝。所有导入器共用配置合并、冲突检查、原子写入和锁。`--dry-run` 复用同一解析器，报告新增、未变化、冲突和跳过项，不创建目录、配置、状态或锁文件；实际导入仍在锁内重新检查冲突。JSON 不输出变量值。
 
-`export` 输出完整权威 TOML，包含原始变量值、`sensitive` 和 `notes`，明确属于敏感导出，不做脱敏。`import toml` 默认替换整份权威配置；`--merge` 保留本地独有项并在变量值或显式元数据冲突时整批拒绝，`--merge --force` 才覆盖冲突。导入文件省略的备注和显示策略在合并时保留。dry-run 与实际导入共用替换或合并计划，报告新增、修改、删除、未变化和冲突但不输出变量值。实际导入保留 `state.toml`，后续 `sync` 依据旧管理键与新配置的并集清理被删除的平台值。
+`export` 默认以 TOML 导出普通明文、`sensitive` 和 `notes`；JSON 同样保留元数据，dotenv 只交换变量。三个格式都排除本地凭据、Profile 和状态。`--redacted` 去掉备注并遮盖显式或启发式识别出的敏感值，`--keys-only` 全部留空。导入拒绝模板。`--merge` 保留本地独有项并在普通值或显式元数据冲突时整批拒绝，`--merge --force` 也不得覆盖私密绑定。预览与导入共用同一计划，实际导入只更新配置，后续用 `sync` 清理旧键。
 
 ## 10. 实施阶段与验收
 
@@ -336,6 +363,12 @@ tests/
 - 三平台格式化、lint、测试和 release 构建。
 - 复核 crates.io 名称、发布元数据与许可后再决定是否发布；发布需单独授权。
 
+### M7：0.6.0 私密凭据与按需执行
+
+- 隔离验证写入核对、轮换与删除中断、迁移后登录恢复、预览零写入、不可用时拒绝明文降级。
+- 从实际子进程核对选择性继承、Profile 与显式映射冲突、输入字节、退出码和失败不启动。三格式回归覆盖旧配置、模板拒绝和本地绑定保护。
+- 三平台真实验收分别记录 `native_credentials`、`secret_exec`、`credential_cleanup`。旧版日志、伪后端、交叉检查或仅记录缺口均不满足本版发布条件。
+
 ## 11. 测试与完成标准
 
 自动化测试必须覆盖：
@@ -356,7 +389,7 @@ tests/
 - 每个目标独立失败以及失败后 `sync` 恢复。
 - 各 shell 的引号、空白、Unicode、多行和命令替换注入样本。
 - 敏感值不会出现在输出、错误和日志中。
-- 测试使用临时 HOME/XDG/APPDATA、伪后端和伪外部命令，不触碰真实用户会话。
+- 测试使用临时 HOME/XDG/APPDATA、伪后端和伪外部命令，不触碰真实用户会话、系统凭据库或外部账户。
 
 发布前必须从真实使用入口完成三平台验收：安装 shell 集成、设置、更新、删除、漂移修复、重新登录和新进程继承。仅单元测试、编译成功或单个平台通过不能视为跨平台目标完成。
 
@@ -374,7 +407,7 @@ cargo build --release
 - `rust-toolchain.toml` 使用 `stable` 通道；初始化版本为 Rust `1.100.1`，即初始化时 rustup 提供的最新 stable，`rust-version` 记录该最低版本。
 - 使用 Rust 2024 edition，提交 `Cargo.lock` 以保证应用依赖可复现。
 - 优先使用标准库，避免为简单逻辑引入运行时或异步框架。
-- 实际依赖包括 clap、clap_complete、serde、serde_json、toml、thiserror、tempfile、directories、unicode-width 和 Windows 平台的 windows-sys；只有实际实现需要时才引入。
+- 依赖清单以 `Cargo.toml` 为准。0.6.0 使用 keyring、平台凭据元数据接口、rpassword、getrandom、zeroize 和 time；应用层沿用同步 I/O。
 - 每个依赖在引入时通过 `cargo add` 获取当时最新稳定兼容版本，不使用 `*` 或未经核实的版本号。
 - 升级 Rust 或依赖属于独立变更，需要重新运行受影响测试，不在功能改动中夹带批量升级。
 

@@ -1,8 +1,8 @@
 # envup
 
-Synchronize persistent environment variables across shells and operating-system user sessions.
+Synchronize ordinary environment variables across shells and user sessions. Keep credentials in the system store and pass them only to a chosen command.
 
-envup keeps one TOML configuration as the source of truth and applies it to:
+envup applies ordinary variables from `config.toml` to:
 
 | Platform | Immediate user session | Login persistence |
 | --- | --- | --- |
@@ -34,6 +34,8 @@ cargo install --path .
 
 Rust `1.100.1` or a newer stable release is required.
 
+Check `envup --version`. The private credential, profile, audit, preview, and multi-format examples below require 0.6.0 or newer. While package managers still offer 0.5.0, use the source installation for these features. Existing version 1 configurations work without conversion. After adding secrets or profiles, use a compatible binary for all commands and restart shells with the updated integration.
+
 ## Agent Skill
 
 External agents can install the envup skill through the open Agent Skills ecosystem. The Skills CLI requires Node.js 22.20 or newer.
@@ -43,11 +45,11 @@ npx skills add Norman-pong/envup --list
 npx skills add Norman-pong/envup --skill envup
 ```
 
-The external agent or user chooses the installation target and scope. Installing the skill does not install envup or change the machine.
+The agent or user chooses the installation target and scope. Installing the skill writes instructions only. It does not install the binary or run setup.
 
 ## Setup
 
-After installing envup, run:
+For persistent shell and user-session synchronization, run:
 
 ```sh
 envup setup
@@ -62,7 +64,7 @@ envup setup --shell zsh
 envup setup --shell powershell
 ```
 
-Use `envup setup --dry-run` to inspect the selected startup file and platform action without creating or modifying anything.
+Use `envup setup --dry-run` to inspect the selected startup file and platform action without creating or modifying anything. Private storage and one-off `exec` commands work without setup.
 
 | Shell | Startup integration |
 | --- | --- |
@@ -114,26 +116,72 @@ envup setup
 envup set EDITOR nvim
 envup set EDITOR --note "Default editor"
 envup set EMPTY ""
-envup unset EDITOR
 envup get EDITOR
-envup get API_TOKEN
 envup status EDITOR --json
 envup exec -- python script.py
 envup list
 envup list --issues --fail-on-issues
 envup version
-envup export > backup.toml
-envup import toml backup.toml --dry-run
+envup unset EMPTY
+envup sync --dry-run --json
 envup sync
 ```
 
-For secrets, pass values through standard input instead of putting them in shell history and process arguments:
+### Private credentials
 
-```bash
-printf '%s' "$NEW_TOKEN" | envup set API_TOKEN --stdin
-envup get API_TOKEN --reveal | some-command --read-token-stdin
+`set`, `set --stdin`, and `profile set` store **plaintext**. `[sensitive]` controls display only. Use the following commands for a reusable credential, replacing `program` with a trusted executable:
+
+```sh
+envup secret set API_TOKEN --confirm --rotate-after 90
+envup secret list --json
+envup secret status API_TOKEN --json
+envup exec --secret API_TOKEN -- program
+envup exec --secret TOKEN=API_TOKEN -- program
+envup exec --stdin-from API_TOKEN -- program
+envup exec --prompt ONE_TIME_TOKEN -- program
 ```
 
+`secret set` hides terminal input. `--confirm` asks twice. For a protected pipe use `secret set API_TOKEN --stdin` alone; it removes one final LF or CRLF. Never put the value in an argument, a note, a reference, or shell history. Private values must be nonempty UTF-8 without NUL.
+
+envup writes and verifies a new entry in macOS Keychain, Linux Secret Service, or Windows Credential Manager before saving its reference. An unavailable store stops the operation. Only references, dates and optional non-secret notes go in `config.toml`. To rotate, repeat `secret set` with the desired metadata. `--expires YYYY-MM-DD` blocks use from that UTC date; `--rotate-after DAYS` sets a reminder. `secret list` shows reminders offline. `secret status` checks availability without displaying values, notes or reference paths.
+
+For a credential already managed elsewhere, link a **read-only** `op://vault/item/field` (1Password) or `bw://UUID` (Bitwarden item password). For example:
+
+```sh
+envup secret link BUILD_TOKEN op://work/build/token
+envup exec --secret BUILD_TOKEN -- program
+envup secret unset BUILD_TOKEN
+```
+
+Linking does not verify access. Keep a trusted, authenticated `op` or `bw` executable on an absolute `PATH` entry. Only an explicit execution request runs the provider. Its raw output is preserved, including newlines. `secret unset` removes a local credential or unlinks an external one, leaving the provider's item intact. Remove any profile bindings first.
+
+For an existing ordinary key, review `envup secret migrate API_TOKEN --dry-run`, then run `envup secret migrate API_TOKEN` in an integrated shell. It verifies storage before removing the ordinary value, note and display policy and clearing the managed session. Run `envup sync` in the integrated shell if session cleanup is pending. Rotate the original credential: history, backups and running processes can retain the old value. If credential deletion was interrupted, restore store access, run `envup secret cleanup` and check `envup secret list --json` for `cleanup_pending: false`. Uninstall preserves live bindings and requires pending credential cleanup to finish first.
+
+### One command and profiles
+
+Plain `exec` inherits the parent environment, applies ordinary variables and removes stale managed keys and registered private names. It never fetches credentials. `--secret TARGET=SOURCE` uses a registered name, `--stdin-from SOURCE` writes the stored bytes without appending a newline, and `--prompt TARGET` reads a one-time value without saving it. The program and its descendants can log or forward received values. Use a trusted executable and limit inheritance, especially when provider authentication is present in the parent.
+
+```sh
+envup profile create dev
+envup profile set dev MODE development
+envup profile bind dev TOKEN API_TOKEN
+envup profile show dev --json
+envup exec --profile dev --require MODE,TOKEN --dry-run --json -- program
+envup exec --clean --keep PATH --only EDITOR --profile dev --env MODE=test -- program
+envup profile create staging
+envup diff dev staging --json
+envup profile unset dev TOKEN
+```
+
+`--only` selects global ordinary names. `--clean` starts empty, including no global variables unless selected with `--only`; `--keep` restores named parent variables with `--clean`. Profiles apply only when selected and include **all** their bindings. Profile variables override selected globals; `--env KEY=VALUE` overrides ordinary values for this run. Private target conflicts and missing `--require` names block launch. A dry run checks names and expiration without prompting, reading credentials, or starting the child.
+
+Use `profile list` and `profile delete NAME` to manage groups. `diff` compares profile entries by target and reports only `different`, `missing_left`, or `missing_right`. For credentials it compares registered names.
+
+### Checks and synchronization
+
+- `check EDITOR --secret API_TOKEN --profile dev --json` checks configured names and credential metadata. Exit 3 means a requirement is missing, expired or unconfirmed. External access remains `unknown` when the CLI is present; the check does not run it.
+- `audit --json --fail-on-issues` reports possible plaintext credentials, expiration and rotation reminders, and pending cleanup. With this flag findings return 3. Heuristics can miss secrets.
+- `sync --dry-run --json` lists the names to set or remove and the planned integration work. It makes no changes and cannot confirm that a platform operation will succeed.
 - `setup` installs shell integration and performs the initial platform synchronization; `--dry-run` only previews the changes.
 - `set` writes the desired value and applies it to the current platform session. `--note TEXT` attaches a user note without changing value masking. Updating a value without `--note` preserves its note. `set KEY --note TEXT` changes only the note of an existing managed key, and `--note=` clears it, including through Windows PowerShell 5.1 argument passing. Notes contain no control characters.
 - `unset` is idempotent and removes the variable, its display override, and its note from the config, shell, and platform session.
@@ -142,10 +190,8 @@ envup get API_TOKEN --reveal | some-command --read-token-stdin
 - `exec -- COMMAND [ARGS...]` runs a child process with authoritative managed values overlaid on its environment and stale managed keys removed. It does not modify the parent shell, config, state, or platform session, and returns the child's exit status.
 - `list` compares the desired config with the current process environment and platform session. The default table shows only `KEY`, `VALUE`, and the user `NOTE`; synchronization columns and diagnostics appear when issues exist or `--issues` is requested. Sensitive values longer than eight characters show only the first and last four characters around a fixed `****` mask; shorter sensitive values remain fully masked. `--json` always includes full target statuses and emits versioned JSON, and `--fail-on-issues` returns status 3 when issues exist.
 - `version` prints the same package version as `--version` and `-V` without reading the managed configuration.
-- `sync` reapplies the desired state, repairs platform integration, and retries incomplete operations. Use it after editing `config.toml`, importing TOML, or when `list --issues` reports drift.
+- `sync` reapplies the ordinary variables, repairs platform integration, and retries incomplete session operations. Use it after editing `config.toml`, importing variables, or when `list --issues` reports drift.
 - `init SHELL` is an advanced command that prints shell integration without modifying startup files.
-- `export` writes the complete authoritative config as TOML to standard output. It includes exact values, sensitive-display overrides, and notes, but excludes `state.toml`.
-- `import toml PATH` replaces the authoritative config by default. `--merge` preserves local-only entries and rejects conflicts; `--merge --force` overwrites conflicting entries while preserving local-only entries. `--dry-run` reports changes without writing, and `--json` emits a structured plan or result without variable values.
 - `import SHELL PATH` imports supported literal assignments for `fish`, `bash`, or `zsh` without sourcing or executing the file. `--dry-run` previews the same parse and conflict checks without creating config, state, directories, or lock files; `--json` emits a structured plan or result.
 - `uninstall` removes envup-owned shell and platform integration and clears managed platform-session variables while preserving `config.toml`. Use `--dry-run` to preview. Restart the terminal afterward; running `sync` later reinstalls the preserved config.
 
@@ -160,10 +206,10 @@ version = 1
 
 [variables]
 EDITOR = "nvim"
-API_TOKEN = "replace-with-a-real-value"
+TEAM_ID = "demo"
 
 [sensitive]
-API_TOKEN = true
+TEAM_ID = true
 
 [notes]
 EDITOR = "Default editor"
@@ -173,18 +219,25 @@ The config directory and files are private to the current user on Unix. `state.t
 
 Variable names must match `[A-Za-z_][A-Za-z0-9_]*`. Empty strings are valid values and differ from unset variables. NUL is rejected.
 
-## Backing up and restoring TOML
+## Import, export and templates
 
 ```bash
 envup export > backup.toml
 envup import toml backup.toml --dry-run
-envup import toml backup.toml
-envup sync
+envup export --format json > backup.json
+envup import json backup.json --merge --dry-run --json
+envup export --format dotenv > settings.env
+envup import dotenv settings.env --dry-run
+envup export --keys-only --format dotenv
+envup export --redacted --format json
+envup template postgres
 ```
 
-Export contains exact variable values, including secrets. Protect the output and any redirected file as sensitive material; export intentionally does not mask values. TOML dry-run output and errors do not include variable values.
+Default exports contain **exact ordinary values**, including any sensitive plaintext. Protect redirected files. TOML and JSON retain display overrides and notes. JSON also accepts a flat string map on import. Dotenv transfers variable names and values only; envup parses literals without executing the file. All three exclude credentials, references, profiles and recovery state.
 
-The default import mode replaces `variables`, `sensitive`, and `notes` as one config while preserving recovery state. The following `sync` removes managed keys absent from the imported config. To retain local-only entries, use `envup import toml --merge PATH`; conflicting values or explicitly provided metadata reject the whole import. Add `--force` to overwrite those conflicts with imported entries. Import changes only `config.toml`; it does not immediately modify the current shell or platform session.
+`--keys-only` leaves values blank. `--redacted` omits notes and masks flagged or suspected secrets even with `sensitive = false`; other values remain visible. Review before sharing. Both produce templates that import rejects. `template docker|github|openai|postgres|ssh` prints a built-in blank example without reading local values.
+
+Remove `--dry-run` to apply an import. By default it replaces `variables`, `sensitive`, and `notes` together, preserving local `[secrets]`, `[profiles]` and recovery state. Use `--merge` to keep local-only entries and reject conflicts; `--merge --force` overwrites ordinary conflicts. Neither can replace a private binding. Review `envup sync --dry-run` and run `envup sync` to apply changes and clear removed keys from the shell and session.
 
 ## Migrating from shell files
 
@@ -201,9 +254,9 @@ For Bash or Zsh, use `envup import bash PATH` or `envup import zsh PATH`. These 
 
 ## Automation and AI agents
 
-Use `status [KEY] --json` for zero-write inspection without values, notes, or lock-file creation. Use `get --json` when the task needs a stored value, `list --json` for full diagnostics, and `import ... --dry-run --json` for import previews instead of parsing tables or human diagnostics. JSON schemas are versioned, sensitive values remain masked by default, and failures include stable codes such as `key_not_found`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`. `export` is the explicit exception to masking because it produces a complete restorable backup.
+Use `status [KEY] --json` for zero-write inspection without values, notes, or lock-file creation. For private names, use `secret list --json` or `secret status KEY --json`. Prefer `import ... --dry-run --json` to parsing tables. JSON schemas are versioned. Error codes include `key_not_found`, `secret_not_found`, `secret_expired`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`.
 
-Prefer `envup exec -- program` when a program needs managed secrets through its environment. This avoids printing secrets into agent transcripts. Use `envup get KEY --reveal | program` only when the consumer requires the value through standard input. Do not use `echo` to inspect secrets, and do not request `--reveal` unless the task explicitly requires it.
+Have the user supply private input directly. Never use environment dumps, `list`, `get --reveal`, or `export` to diagnose credentials. `get --reveal` is limited to ordinary keys. Confirm the consumer and required access before using `exec --secret`, `--stdin-from`, or a profile with bindings.
 
 ## Platform notes
 
@@ -232,7 +285,7 @@ cargo build --release
 
 Unit and integration tests use temporary config and home directories, child shell processes, and fake platform backends. They do not modify real launchd, systemd, Windows registry, or shell startup state. Version 0.1.1 has also been checked through real Windows, Linux, and macOS user-session and new-process entry points. Version 0.2.0 setup was verified through real Bash on `dev:gerrit` and PowerShell 5.1 on `WindowsTest1787`, with original startup files restored and test state removed. Full logout/login cycles have not been separately exercised.
 
-`ENVUP_CONFIG_DIR` can point to an isolated config directory for local testing. It does not sandbox native `set`, `unset`, or `sync` platform operations.
+`ENVUP_CONFIG_DIR` isolates configuration files only. Platform writes and native credential operations still affect the current user. Automated tests use fake credential backends and provider executables.
 
 ## License
 
