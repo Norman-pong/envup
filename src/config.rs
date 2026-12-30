@@ -91,6 +91,35 @@ pub struct Config {
     pub sensitive: BTreeMap<String, bool>,
     #[serde(default)]
     pub notes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, Secret>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Secret {
+    pub source: String,
+    pub note: Option<String>,
+    pub expires: Option<String>,
+    pub rotate_on: Option<String>,
+}
+
+pub(crate) fn lookup<'a, T>(map: &'a BTreeMap<String, T>, key: &str) -> Option<&'a str> {
+    lookup_for_platform(map, key, cfg!(windows))
+}
+
+pub(crate) fn lookup_for_platform<'a, T>(
+    map: &'a BTreeMap<String, T>,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<&'a str> {
+    if case_insensitive {
+        map.keys()
+            .find(|k| k.eq_ignore_ascii_case(key))
+            .map(String::as_str)
+    } else {
+        map.get_key_value(key).map(|(key, _)| key.as_str())
+    }
 }
 
 impl Default for Config {
@@ -100,11 +129,22 @@ impl Default for Config {
             variables: BTreeMap::new(),
             sensitive: BTreeMap::new(),
             notes: BTreeMap::new(),
+            secrets: BTreeMap::new(),
         }
     }
 }
 
 impl Config {
+    pub fn portable(&self) -> Self {
+        Self {
+            version: self.version,
+            variables: self.variables.clone(),
+            notes: self.notes.clone(),
+            sensitive: self.sensitive.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.version != FORMAT_VERSION {
             return Err(Error::Message(format!(
@@ -137,9 +177,27 @@ impl Config {
             })?;
         }
 
+        let mut ids = BTreeSet::new();
+        for (key, secret) in &self.secrets {
+            crate::secret::validate_alias(key)?;
+            crate::secret::validate(secret)?;
+            if lookup(&self.variables, key).is_some() {
+                return Err(Error::coded(
+                    "secret_conflict",
+                    format!("{key} is also a private variable"),
+                ));
+            }
+            if let Some(id) = secret.source.strip_prefix("native:")
+                && !ids.insert(id)
+            {
+                return Err(Error::Message(
+                    "duplicate native credential reference".into(),
+                ));
+            }
+        }
         if cfg!(windows) {
             let mut names = BTreeSet::new();
-            for key in self.variables.keys() {
+            for key in self.variables.keys().chain(self.secrets.keys()) {
                 if !names.insert(key.to_lowercase()) {
                     return Err(Error::Message(format!(
                         "variable name {key} conflicts with another name on Windows"
@@ -160,6 +218,8 @@ pub struct State {
     pub managed_keys: BTreeSet<String>,
     #[serde(default)]
     pub dirty: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub credential_cleanup: BTreeSet<String>,
 }
 
 impl Default for State {
@@ -168,6 +228,7 @@ impl Default for State {
             version: FORMAT_VERSION,
             managed_keys: BTreeSet::new(),
             dirty: false,
+            credential_cleanup: BTreeSet::new(),
         }
     }
 }
@@ -182,6 +243,9 @@ impl State {
         }
         for key in &self.managed_keys {
             validate_key(key)?;
+        }
+        for id in &self.credential_cleanup {
+            crate::credential::validate_id(id)?;
         }
         Ok(())
     }

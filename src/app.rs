@@ -25,7 +25,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn plain(message: String) -> Self {
+    pub(crate) fn plain(message: String) -> Self {
         Self {
             message,
             diagnostics: String::new(),
@@ -93,6 +93,9 @@ pub fn execute(
         ),
         Command::Status { key, json } => status(store, platform, key, json),
         Command::Exec { command } => exec(store, command, platform.keys_are_case_insensitive()),
+        Command::Secret { command } => {
+            crate::secret::run(store, command, &crate::credential::Native)
+        }
         Command::List {
             issues,
             json,
@@ -228,6 +231,9 @@ fn exec(
         } else {
             command.env_remove(key);
         }
+    }
+    for key in config.secrets.keys() {
+        command.env_remove(key);
     }
     let status = command.status().map_err(|error| {
         Error::coded("exec_failed", format!("cannot start exec command: {error}"))
@@ -464,11 +470,21 @@ fn uninstall_with_context(
     dry_run: bool,
 ) -> Result<Outcome> {
     let kind = context.shell_kind(requested_shell)?;
+    let (config, state, _lock) = if dry_run {
+        store.read_snapshot()?
+    } else {
+        let lock = store.lock()?;
+        (store.load_config()?, store.load_state()?, Some(lock))
+    };
+    if !state.credential_cleanup.is_empty() {
+        return Err(Error::coded(
+            "cleanup_pending",
+            "run `envup secret cleanup` before uninstalling",
+        ));
+    }
+    let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     if dry_run {
         platform.validate_uninstall(store.paths())?;
-        let config = store.load_config()?;
-        let state = store.load_state()?;
-        let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
         let removal = setup::uninstall_shell(context, kind, true)?;
         let key_list = keys.into_iter().collect::<Vec<_>>().join(", ");
         return Ok(Outcome::plain(format!(
@@ -484,12 +500,8 @@ fn uninstall_with_context(
         )));
     }
 
-    let _lock = store.lock()?;
     platform.preflight(store.paths())?;
     platform.validate_uninstall(store.paths())?;
-    let config = store.load_config()?;
-    let state = store.load_state()?;
-    let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     let removal = setup::uninstall_shell(context, kind, false).map_err(|error| {
         Error::coded(
             "partial_failure",
@@ -738,6 +750,12 @@ fn unset(
     let executable = executable()?;
     let _lock = store.lock()?;
     let mut config = store.load_config()?;
+    if crate::config::lookup(&config.secrets, key).is_some() {
+        return Err(Error::coded(
+            "secret_conflict",
+            "private variable; use `envup secret unset` to remove it",
+        ));
+    }
     let mut state = store.load_state()?;
     platform.preflight(store.paths())?;
     let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
@@ -956,18 +974,7 @@ fn record_result(report: &mut Report, platform: &str, action: &str, key: &str, r
 }
 
 fn config_key<'a>(config: &'a Config, key: &str, case_insensitive: bool) -> Option<&'a str> {
-    if case_insensitive {
-        config
-            .variables
-            .keys()
-            .find(|candidate| candidate.eq_ignore_ascii_case(key))
-            .map(String::as_str)
-    } else {
-        config
-            .variables
-            .get_key_value(key)
-            .map(|(key, _)| key.as_str())
-    }
+    crate::config::lookup_for_platform(&config.variables, key, case_insensitive)
 }
 
 fn canonical_key(config: &Config, state: &State, key: &str, case_insensitive: bool) -> String {

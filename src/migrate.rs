@@ -74,7 +74,8 @@ pub struct ConfigImportPreview {
 
 pub fn export_config(config: &Config) -> Result<String> {
     config.validate()?;
-    toml::to_string_pretty(config)
+    let portable = config.portable();
+    toml::to_string_pretty(&portable)
         .map_err(|error| Error::Message(format!("cannot serialize config: {error}")))
 }
 
@@ -153,19 +154,28 @@ pub fn import_config(
     let _lock = store.lock()?;
     let current = store.load_config()?;
     let preview = config_import_plan(&current, &imported, mode, cfg!(windows));
+
     if let Some(key) = preview.conflicts.first() {
-        return Err(Error::coded(
-            "import_conflict",
-            format!("import conflict for {key}; use --merge --force to overwrite it"),
-        ));
+        return Err(import_conflict_error(&current, key, cfg!(windows)));
     }
-    let updated = if mode == ConfigImportMode::Replace {
-        imported
-    } else {
-        merge_config(&current, &imported, cfg!(windows))
-    };
+    let updated = apply_import_config(&current, &imported, mode, cfg!(windows));
     store.save_config(&updated)?;
     Ok(preview)
+}
+
+fn import_conflict_error(current: &Config, key: &str, case_insensitive: bool) -> Error {
+    if secret_alias_exists(current, key, case_insensitive) {
+        return Error::coded(
+            "import_conflict",
+            format!(
+                "import conflict for {key}; it conflicts with a local secret alias and cannot be overwritten"
+            ),
+        );
+    }
+    Error::coded(
+        "import_conflict",
+        format!("import conflict for {key}; use --merge --force to overwrite it"),
+    )
 }
 
 fn parse_config_file(path: &Path) -> Result<Config> {
@@ -184,6 +194,15 @@ fn parse_config_file(path: &Path) -> Result<Config> {
             ),
         )
     })?;
+    if !config.secrets.is_empty() {
+        return Err(Error::coded(
+            "invalid_import_config",
+            format!(
+                "invalid TOML config {}: imports cannot include local secrets or profiles",
+                path.display()
+            ),
+        ));
+    }
     config.validate().map_err(|error| {
         Error::coded(
             "invalid_import_config",
@@ -201,6 +220,10 @@ fn config_import_plan(
 ) -> ConfigImportPreview {
     let mut preview = ConfigImportPreview::default();
     for (key, value) in &imported.variables {
+        if secret_alias_exists(current, key, case_insensitive) {
+            preview.conflicts.push(key.clone());
+            continue;
+        }
         let Some(current_key) = existing_config_key(current, key, case_insensitive) else {
             preview.added += 1;
             continue;
@@ -276,23 +299,32 @@ fn merge_config(current: &Config, imported: &Config, case_insensitive: bool) -> 
     merged
 }
 
+fn apply_import_config(
+    current: &Config,
+    imported: &Config,
+    mode: ConfigImportMode,
+    case_insensitive: bool,
+) -> Config {
+    if mode != ConfigImportMode::Replace {
+        return merge_config(current, imported, case_insensitive);
+    }
+    Config {
+        secrets: current.secrets.clone(),
+
+        ..imported.clone()
+    }
+}
+
 fn existing_config_key<'a>(
     config: &'a Config,
     key: &str,
     case_insensitive: bool,
 ) -> Option<&'a str> {
-    if case_insensitive {
-        config
-            .variables
-            .keys()
-            .find(|candidate| candidate.eq_ignore_ascii_case(key))
-            .map(String::as_str)
-    } else {
-        config
-            .variables
-            .get_key_value(key)
-            .map(|(key, _)| key.as_str())
-    }
+    crate::config::lookup_for_platform(&config.variables, key, case_insensitive)
+}
+
+fn secret_alias_exists(config: &Config, key: &str, case_insensitive: bool) -> bool {
+    crate::config::lookup_for_platform(&config.secrets, key, case_insensitive).is_some()
 }
 
 fn import_plan(
@@ -303,16 +335,12 @@ fn import_plan(
     let mut plan = ImportPlan::default();
     let mut added_case_keys = BTreeSet::new();
     for (key, value) in variables {
-        let existing = if case_insensitive {
-            config
-                .variables
-                .iter()
-                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
-        } else {
-            config.variables.get_key_value(key)
-        };
-        if let Some((_, existing)) = existing {
-            if existing == value {
+        if secret_alias_exists(config, key, case_insensitive) {
+            plan.conflicts.push(key.clone());
+            continue;
+        }
+        if let Some(existing) = existing_config_key(config, key, case_insensitive) {
+            if &config.variables[existing] == value {
                 plan.unchanged += 1;
             } else {
                 plan.conflicts.push(key.clone());

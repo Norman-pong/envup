@@ -10,6 +10,7 @@ use crate::app;
 use crate::config::{Config, State, Store, managed_keys_for_platform};
 use crate::error::{Error, Result};
 use crate::platform;
+use crate::secret::SecretCommand;
 use crate::shell::{self, ShellKind, ShellSnapshot};
 
 #[derive(Debug, Parser)]
@@ -96,6 +97,11 @@ pub enum Command {
             help = "Command and arguments to execute"
         )]
         command: Vec<OsString>,
+    },
+    #[command(about = "Manage private variables in the system credential store")]
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
     },
     #[command(about = "Show synchronization status")]
     List {
@@ -207,6 +213,7 @@ impl Command {
     fn json_output(&self) -> bool {
         match self {
             Self::Get { json, .. } | Self::Status { json, .. } | Self::List { json, .. } => *json,
+            Self::Secret { command } => command.json_output(),
             Self::Import { command } => command.json_output(),
             _ => false,
         }
@@ -309,8 +316,15 @@ pub fn main_entry() -> i32 {
 }
 
 fn run_normal(args: Vec<OsString>) -> i32 {
+    let private = matches!(args.get(1).and_then(|s| s.to_str()), Some("secret"));
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
+        Err(error) if private && error.use_stderr() => {
+            eprintln!(
+                "error: invalid arguments; see command help. Use a prompt or --stdin for private values."
+            );
+            return error.exit_code();
+        }
         Err(error) => return report_clap_error(error),
     };
     let json = cli.command.json_output();
