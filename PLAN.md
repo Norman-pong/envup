@@ -1,12 +1,14 @@
 # envup 实施计划
 
-更新时间：2026-12-27
+更新时间：2026-12-30
 
 当前状态：核心功能、三平台后端、迁移、CI 与发布元数据已实现；0.5.0 已发布到 crates.io 和 Homebrew Tap。0.5.0 新增通用 envup Agent Skill 与零写入、无值的 `status [KEY] [--json]`；公共 Skill 的默认发现与通用安装已在 CI 验收，内部发布技能不进入公共发现。发布源码提交 `1277e73` 对应 CI run `52048017822`，Skill 以及 macOS 26 arm64、Ubuntu 22.04、Windows 的格式、Clippy、测试、release 构建和产物上传全部通过；macOS 本机 144 项测试、格式、Clippy 与 release 构建也通过。此前 macOS 15 任务两次未分配 runner，macOS 14 已于 2026-11-02 退役，相关候选 run 均未作为发布依据；最终 macOS 26 arm64 任务实际执行并通过架构断言。
 
 WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `20abd835ce96c28f9cc4aa5fde5cb75868f291ee5051fdcbb9147f9e7eb31fe4`，复用上一轮成功的临时 `.cmd` 转发与补全 completer 适配，执行同一 CI exe。真实回归覆盖三种版本调用、`status` 零写入、单键与无值输出、`TabExpansion2` 补全、注册表、当前进程、TOML、备注、空值、脱敏、列表和重复 sync，输出 `WINDOWS_REGRESSION_OK` 与 `REMOTE_CLEANUP_OK`；默认 envup 配置、注册表测试键和上传目录均无残留，未将其记为桌面交互 ShellExecute 验收。crates.io 官方索引全新 `CARGO_HOME` 安装、API checksum 与静态源包 SHA-256 `c07a78f99133520a84c64976ea85907129ba138633441d9c49fa681336e58f56` 核对通过；Tap 提交 `3466515` 已推送，卸载本机 Homebrew 包后执行远端 formula 的实际源码安装、`brew test`、版本与 `status --help` 检查通过；livecheck 在提交前已显示 `0.5.0 ==> 0.5.0`。
 
 Linux 最终回归在 Ubuntu 22.04 x86_64 完成，139 项测试、并发 20/20、真实并发探针 17/17、systemd 456/456 和清理 21/21 全部通过且无残留；这些结果不替代完整注销重登周期。
+
+2026-12-30 的工程流程改进不改变已发布的 0.5.0 crate。内部新增开发与发布技能、仓库外发布状态台账、三平台 artifact/源码绑定、证据哈希校验和版本化 Windows PowerShell 5.1 回归脚本；后续发布默认要求三平台真实回归与清理证据，同一源码和同一 CI artifact 的可追溯结果可以复用，旧提交或本地另行构建不能替代。完整注销重登与桌面 ShellExecute/GUI 仍须作为独立覆盖或明确缺口记录，涉及这些路径的变更不得跳过对应专项验收。本轮只验证流程资产，不执行真实发布或三平台真实写入。
 
 0.4.1 的历史发布中，新增 `get` 变量名动态 Tab 补全与 `version` 子命令，并保留 `--version`、`-V`。补全仅提供 `config.toml` 的受管键名，不输出值或备注，配置缺失或无效时安静返回空变量候选且不写配置或平台会话。发布源码提交 `be98004` 对应 CI run `51919023808`，三平台格式、Clippy、测试、release 构建及产物上传全部通过；macOS 本机格式、Clippy、全部测试、release 构建、crate 打包及 release 二进制版本与补全验收通过。首轮 CI 暴露 Bash 5 测试驱动未传当前词的问题，修正后重新执行完整门禁并全绿，旧 run 未作为发布依据。
 
@@ -375,3 +377,13 @@ cargo build --release
 - 实际依赖包括 clap、clap_complete、serde、serde_json、toml、thiserror、tempfile、directories、unicode-width 和 Windows 平台的 windows-sys；只有实际实现需要时才引入。
 - 每个依赖在引入时通过 `cargo add` 获取当时最新稳定兼容版本，不使用 `*` 或未经核实的版本号。
 - 升级 Rust 或依赖属于独立变更，需要重新运行受影响测试，不在功能改动中夹带批量升级。
+
+## 13. 开发与发布流程资产
+
+- 项目内部技能位于 `.agents/skills/`。`development` 负责开发到可提交状态，不自动进入发布；`release` 负责版本、CI、三平台证据、crates.io、Tap 和续跑。目录名、`SKILL.md` 的 `name` 与评测的 `skill_name` 一致。两者均设置 `metadata.internal: "true"`，公共安装工具默认只发现 `skills/envup/SKILL.md`。
+- `.agents/skills/release/scripts/release.py` 提供只读 `preflight`、`show`、`check` 和显式状态记录入口。状态与证据文件必须位于仓库外，文件权限为 `0600`，摘要输出不包含证据路径或日志正文。
+- 发布阶段依次为本地门禁、唯一 CI run、三平台 artifact 与真实回归、crates 发布与官方安装、Tap 推送与远端安装、发布记录。首次登记各平台二进制时从已绑定的 run 重新下载并比对 SHA-256，须在产物过期前完成。阶段跳跃、源码漂移、artifact 错配、清理未完成、证据哈希变化和 crate 发布后的前序重写均应失败。
+- 三平台结果必须明确 `source_sha`、`artifact_sha256`、`regression_ok`、`cleanup_ok`、`coverage` 和 `gaps`；Windows 额外明确临时 `.cmd` 进程适配，不能描述为桌面 ShellExecute/GUI 验收。
+- `windows-regression.ps1` 与 `windows-cleanup.ps1` 是后续 Windows 发布的版本化入口。CI 只解析其语法，不把解析结果记为 PowerShell 5.1 或真实注册表回归。
+- 在仓库根目录运行 `python3 -m unittest discover -s .agents/skills/release/scripts/tests -p 'test_*.py'` 和 `python3 .agents/skills/release/scripts/release.py preflight --tool git --tool gh` 检查流程资产。CI 另行验证公共技能的默认发现与通用安装。
+- 开发与发布技能分别维护 `evals/evals.json`，覆盖正常路径、拒绝路径和恢复路径。技能行为改动尽量用独立会话对照旧技能或无技能结果；没有对照时只报告静态改进，不宣称行为提升。

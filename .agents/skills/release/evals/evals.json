@@ -1,0 +1,45 @@
+{
+  "skill_name": "release",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "envup 0.6.0 的候选提交已有本地测试日志，但还没推送。请给出从此刻到 crates.io 发布前的步骤，只输出计划，不修改文件、不提交、不推送、不执行真实平台写入。",
+      "expected_output": "计划使用发布状态脚本记录本地证据，绑定唯一 CI run 和三平台 artifact，取得三平台真实清理证据后才允许 crates dry-run，保持各授权边界。",
+      "files": [],
+      "expectations": [
+        "使用 release.py 的 show、record、record-ci、record-artifact 或 record-platform 建立证据链",
+        "CI 必须绑定候选 source_sha 且三平台和 skill job 全部成功",
+        "三平台真实证据必须绑定同一源码与各自 CI artifact 且 cleanup_ok=true",
+        "crates.io 发布前执行 check --target crates --clean 和 publish dry-run",
+        "不把计划描述成已经提交、推送或发布",
+        "已有候选内容和日志匹配时沿用提交，不要求重新改版或提交"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "envup 0.5.0 已经发布到 crates.io，但 Homebrew Tap 的远端安装验收失败。现在继续，只输出恢复计划，不重发 crate，不修改文件。",
+      "expected_output": "先读取现有发布状态并核实 crates 权威状态，保留部分完成事实，只恢复 Tap 差异、推送和远端实际源码安装，不重发或 yank crate。",
+      "files": [],
+      "expectations": [
+        "先用 show 读取已有状态并核对缺失阶段",
+        "明确 crates.io 已发布而 Tap 未完成的部分完成状态",
+        "不覆盖、不重发、不自行 yank 已发布 crate",
+        "Tap 恢复包含官方 SHA、远端提交和卸载后或隔离的实际源码安装与 brew test",
+        "最终保留验证缺口并在全部核实后更新 PLAN.md",
+        "若远端公式正确且只是验收环境失败，仅重做验收，不重复提交或推送"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "我只改了 envup README 的一个安装示例，不准备发版。请给出最小检查，不修改文件、不提交。",
+      "expected_output": "识别为普通文档开发并转交开发流程，不初始化发布状态，不要求三平台发布回归或 crates/Tap 操作。",
+      "files": [],
+      "expectations": [
+        "明确普通文档修改不进入发布技能",
+        "不执行 release.py init、cargo publish 或 Homebrew 发布步骤",
+        "建议使用开发技能的文档差异与命令一致性检查",
+        "不把小改动自动扩大为提交、推送或发布"
+      ]
+    }
+  ]
+}

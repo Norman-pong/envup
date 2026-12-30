@@ -1,2 +1,10 @@
 /target/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/development/
+!/.agents/skills/release/
+__pycache__/
+*.pyc
 .DS_Store

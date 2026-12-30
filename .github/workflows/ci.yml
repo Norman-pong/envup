@@ -22,6 +22,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $paths = @(
+            '.agents/skills/release/scripts/windows-regression.ps1',
+            '.agents/skills/release/scripts/windows-cleanup.ps1'
+          )
+          foreach ($path in $paths) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              Write-Error ($errors | Out-String)
+              exit 1
+            }
+          }
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64
       - uses: dtolnay/rust-toolchain@stable
@@ -45,6 +61,11 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22.20.0
+      - name: Validate internal workflow skills
+        shell: bash
+        run: |
+          python3 -m unittest discover -s .agents/skills/release/scripts/tests -p 'test_*.py'
+          python3 .agents/skills/release/scripts/release.py preflight --tool git --tool gh
       - name: Validate public skill discovery
         shell: bash
         run: |
