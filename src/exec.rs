@@ -823,6 +823,7 @@ fn profile_not_found(name: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Profile, Secret};
 
     fn args(command: &[&str]) -> ExecArgs {
         ExecArgs {
@@ -831,8 +832,35 @@ mod tests {
         }
     }
 
+    fn parent(entries: &[(&str, &str)], case_insensitive: bool) -> BTreeMap<String, OsString> {
+        entries
+            .iter()
+            .map(|&(key, value)| (key_id(key, case_insensitive), OsString::from(value)))
+            .collect()
+    }
+
     fn parsed(args: ExecArgs) -> ParsedArgs {
         parse_args(args).unwrap()
+    }
+
+    fn plan_for(
+        config: &Config,
+        state: &State,
+        parent_env: BTreeMap<String, OsString>,
+        args: ExecArgs,
+        case_insensitive: bool,
+    ) -> Result<Plan> {
+        let parsed = parse_args(args)?;
+        build_plan(config, state, parent_env, &parsed, case_insensitive)
+    }
+
+    fn secret(source: &str) -> Secret {
+        Secret {
+            source: source.to_owned(),
+            note: None,
+            expires: None,
+            rotate_on: None,
+        }
     }
 
     #[test]
@@ -918,5 +946,391 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("comma-separated"));
+    }
+
+    #[test]
+    fn default_plan_applies_ordinary_variables_and_removes_stale_and_aliases() {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "fixture-editor".to_owned());
+        config.secrets.insert(
+            "SECRET_ALIAS".to_owned(),
+            secret("op://fixture-vault/fixture-item/fixture-field"),
+        );
+        let mut state = State::default();
+        state.managed_keys.insert("STALE".to_owned());
+
+        let plan = plan_for(
+            &config,
+            &state,
+            parent(
+                &[
+                    ("EDITOR", "old-editor"),
+                    ("STALE", "old-stale"),
+                    ("SECRET_ALIAS", "old-secret-alias"),
+                    ("UNMANAGED", "keep-me"),
+                ],
+                false,
+            ),
+            args(&["echo"]),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(plan.ordinary.len(), 1);
+        assert_eq!(plan.ordinary["EDITOR"].value.as_str(), "fixture-editor");
+        assert_eq!(plan.removals["STALE"], "STALE");
+        assert_eq!(plan.removals["SECRET_ALIAS"], "SECRET_ALIAS");
+        assert!(!plan.removals.contains_key("EDITOR"));
+        assert!(!plan.removals.contains_key("UNMANAGED"));
+    }
+
+    #[test]
+    fn only_plan_filters_ordinary_variables_and_clears_unselected_managed_keys() {
+        let mut config = Config::default();
+        config.variables.insert("FIRST".to_owned(), "1".to_owned());
+        config.variables.insert("SECOND".to_owned(), "2".to_owned());
+        let mut state = State::default();
+        state.managed_keys.insert("OLD".to_owned());
+
+        let mut raw = args(&["echo"]);
+        raw.only = Some("FIRST".to_owned());
+        let plan = plan_for(
+            &config,
+            &state,
+            parent(&[("SECOND", "inherited")], false),
+            raw,
+            false,
+        )
+        .unwrap();
+
+        assert!(plan.ordinary.contains_key("FIRST"));
+        assert!(!plan.ordinary.contains_key("SECOND"));
+        assert_eq!(plan.removals["SECOND"], "SECOND");
+        assert_eq!(plan.removals["OLD"], "OLD");
+    }
+
+    #[test]
+    fn clean_plan_keeps_only_requested_inherited_selected_profile_and_explicit_values() {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("BASE".to_owned(), "base-value".to_owned());
+        config
+            .variables
+            .insert("SELECTED".to_owned(), "selected-value".to_owned());
+        let mut profile = Profile::default();
+        profile
+            .variables
+            .insert("PROFILE_ONLY".to_owned(), "profile-value".to_owned());
+        profile
+            .variables
+            .insert("SELECTED".to_owned(), "profile-override".to_owned());
+        config.profiles.insert("dev".to_owned(), profile);
+
+        let mut raw = args(&["echo"]);
+        raw.clean = true;
+        raw.only = Some("SELECTED".to_owned());
+        raw.keep = Some("KEEP_ME".to_owned());
+        raw.profile = Some("dev".to_owned());
+        raw.env = vec!["EXPLICIT=explicit-value".to_owned()];
+        let plan = plan_for(
+            &config,
+            &State::default(),
+            parent(
+                &[
+                    ("KEEP_ME", "kept-value"),
+                    ("OTHER", "dropped-value"),
+                    ("SELECTED", "inherited"),
+                ],
+                false,
+            ),
+            raw,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(plan.ordinary.len(), 3);
+        assert_eq!(plan.ordinary["SELECTED"].value.as_str(), "profile-override");
+        assert_eq!(
+            plan.ordinary["PROFILE_ONLY"].value.as_str(),
+            "profile-value"
+        );
+        assert_eq!(plan.ordinary["EXPLICIT"].value.as_str(), "explicit-value");
+        assert!(!plan.ordinary.contains_key("BASE"));
+        assert!(plan.removals.is_empty());
+        assert!(plan.keep.contains_key("KEEP_ME"));
+
+        let text = render_dry_run(&plan, false);
+        assert!(text.contains("SELECTED"));
+        assert!(text.contains("PROFILE_ONLY"));
+        assert!(text.contains("inherit KEEP_ME"));
+        assert!(!text.contains("base-value"));
+        assert!(!text.contains("selected-value"));
+        assert!(!text.contains("profile-value"));
+        assert!(!text.contains("profile-override"));
+        assert!(!text.contains("explicit-value"));
+        assert!(!text.contains("kept-value"));
+
+        let json = render_dry_run(&plan, true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["clean"], true);
+        for forbidden in [
+            "base-value",
+            "selected-value",
+            "profile-value",
+            "profile-override",
+            "explicit-value",
+            "kept-value",
+        ] {
+            assert!(!json.contains(forbidden));
+            assert!(!text.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_private_and_ordinary_conflicts_case_insensitively() {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("API_TOKEN".to_owned(), "plain".to_owned());
+
+        let mut raw = args(&["echo"]);
+        raw.secret = vec!["API_TOKEN=CREDENTIAL".to_owned()];
+        let error = plan_for(&config, &State::default(), parent(&[], true), raw, true).unwrap_err();
+        assert_eq!(error.code(), "secret_conflict");
+
+        let mut raw = args(&["echo"]);
+        raw.secret = vec!["TOKEN=CREDENTIAL".to_owned()];
+        raw.prompt = vec!["token".to_owned()];
+        let error = plan_for(
+            &Config::default(),
+            &State::default(),
+            parent(&[], true),
+            raw,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "duplicate_target");
+
+        let mut raw = args(&["echo"]);
+        raw.prompt = vec!["api_token".to_owned()];
+        let error = plan_for(
+            &Config::default(),
+            &State::default(),
+            parent(&[("API_TOKEN", "inherited")], true),
+            raw,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "secret_conflict");
+    }
+
+    #[test]
+    fn private_binding_may_replace_cleared_private_alias_without_leaking_plain_conflict() {
+        let mut config = Config::default();
+        config.secrets.insert(
+            "API_TOKEN".to_owned(),
+            secret("op://fixture-vault/fixture-item/fixture-field"),
+        );
+
+        let mut raw = args(&["echo"]);
+        raw.secret = vec!["API_TOKEN".to_owned()];
+        let plan = plan_for(
+            &config,
+            &State::default(),
+            parent(&[("API_TOKEN", "inherited")], false),
+            raw,
+            false,
+        )
+        .unwrap();
+        assert!(plan.private.contains_key("API_TOKEN"));
+        assert!(!plan.removals.contains_key("API_TOKEN"));
+
+        let mut raw = args(&["echo"]);
+        raw.env = vec!["API_TOKEN=plain".to_owned()];
+        let error =
+            plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap_err();
+        assert_eq!(error.code(), "secret_conflict");
+    }
+
+    #[test]
+    fn explicit_env_overrides_inherited_and_config_but_duplicate_env_is_rejected() {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "config".to_owned());
+        let mut raw = args(&["echo"]);
+        raw.env = vec!["EDITOR=explicit".to_owned()];
+        let plan = plan_for(
+            &config,
+            &State::default(),
+            parent(&[("EDITOR", "inherited")], false),
+            raw,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.ordinary["EDITOR"].value.as_str(), "explicit");
+        assert_eq!(plan.ordinary["EDITOR"].origin, Origin::EnvFlag);
+
+        let mut raw = args(&["echo"]);
+        raw.env = vec!["EDITOR=one".to_owned(), "EDITOR=two".to_owned()];
+        let error = plan_for(
+            &Config::default(),
+            &State::default(),
+            parent(&[], false),
+            raw,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "duplicate_target");
+    }
+
+    #[test]
+    fn profile_variables_override_ordinary_and_profile_secret_targets_are_checked() {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "vim".to_owned());
+        config.secrets.insert(
+            "PROD_TOKEN".to_owned(),
+            secret("op://fixture-vault/fixture-item/fixture-field"),
+        );
+        let mut profile = Profile::default();
+        profile
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        profile
+            .secrets
+            .insert("API_TOKEN".to_owned(), "PROD_TOKEN".to_owned());
+        config.profiles.insert("dev".to_owned(), profile);
+
+        let mut raw = args(&["echo"]);
+        raw.profile = Some("dev".to_owned());
+        let plan = plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap();
+        assert_eq!(plan.ordinary["EDITOR"].value.as_str(), "nvim");
+        assert!(plan.private.contains_key("API_TOKEN"));
+        assert_eq!(
+            plan.private["API_TOKEN"].kind.credential(),
+            Some("PROD_TOKEN")
+        );
+
+        for forbidden in ["vim", "nvim", "PROD_TOKEN", "op://fixture-vault"] {
+            assert!(!render_dry_run(&plan, false).contains(forbidden));
+        }
+
+        let mut raw = args(&["echo"]);
+        raw.profile = Some("dev".to_owned());
+        raw.secret = vec!["API_TOKEN=OTHER".to_owned()];
+        let error =
+            plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap_err();
+        assert_eq!(error.code(), "duplicate_target");
+
+        let mut raw = args(&["echo"]);
+        raw.profile = Some("missing".to_owned());
+        let error =
+            plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap_err();
+        assert_eq!(error.code(), "profile_not_found");
+    }
+
+    #[test]
+    fn require_checks_effective_presence_including_empty_and_clean_modes() {
+        let mut config = Config::default();
+        config.variables.insert("EMPTY".to_owned(), String::new());
+
+        let mut raw = args(&["echo"]);
+        raw.require = Some("EMPTY".to_owned());
+        plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap();
+
+        let mut raw = args(&["echo"]);
+        raw.require = Some("HOME,MISSING".to_owned());
+        let error = plan_for(
+            &Config::default(),
+            &State::default(),
+            parent(&[("HOME", "/home/fixture")], false),
+            raw,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "missing_required");
+        assert!(error.to_string().contains("MISSING"));
+
+        let mut raw = args(&["echo"]);
+        raw.clean = true;
+        raw.require = Some("HOME".to_owned());
+        let error = plan_for(
+            &Config::default(),
+            &State::default(),
+            parent(&[("HOME", "/home/fixture")], false),
+            raw,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "missing_required");
+
+        let mut raw = args(&["echo"]);
+        raw.clean = true;
+        raw.keep = Some("HOME".to_owned());
+        raw.require = Some("HOME".to_owned());
+        plan_for(
+            &Config::default(),
+            &State::default(),
+            parent(&[("HOME", "/home/fixture")], false),
+            raw,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn preflight_reports_unregistered_secret_without_reading_credentials() {
+        let mut raw = args(&["echo"]);
+        raw.secret = vec!["UNREGISTERED".to_owned()];
+        let parsed = parsed(raw);
+        let plan = build_plan(
+            &Config::default(),
+            &State::default(),
+            parent(&[], false),
+            &parsed,
+            false,
+        )
+        .unwrap();
+        let error = preflight_secrets(&Config::default(), &plan).unwrap_err();
+        assert!(error.to_string().contains("not registered"));
+    }
+
+    #[test]
+    fn dry_run_never_starts_commands_or_creates_the_store_or_prompts() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("absent");
+        let store = Store::new(crate::config::Paths::from_root(&root));
+        let mut raw = args(&["never-run-fixture-command"]);
+        raw.dry_run = true;
+        raw.json = true;
+        raw.env = vec!["PLAIN=plain-fixture-value".to_owned()];
+        raw.prompt = vec!["ONE_TIME".to_owned()];
+        let outcome = run(&store, raw, false).unwrap();
+        assert!(!root.exists());
+        let value: serde_json::Value = serde_json::from_str(&outcome.message).unwrap();
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["environment"][0]["key"], "PLAIN");
+        assert!(!outcome.message.contains("plain-fixture-value"));
+        assert!(outcome.message.contains("ONE_TIME"));
+    }
+
+    #[test]
+    fn unregistered_secret_blocks_execution_without_creating_the_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("absent");
+        let store = Store::new(crate::config::Paths::from_root(&root));
+        let mut raw = args(&["never-run-fixture-command"]);
+        raw.secret = vec!["UNREGISTERED".to_owned()];
+        let error = run(&store, raw, false).unwrap_err();
+        assert!(error.to_string().contains("not registered"));
+        assert!(!root.exists());
     }
 }
