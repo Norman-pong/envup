@@ -1118,6 +1118,151 @@ export LITERAL='$HOME $(touch nope) `touch nope`'
     }
 
     #[test]
+    fn transfer_preserves_local_secrets_and_profiles_across_formats() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(StorePaths::from_root(directory.path().join("config")));
+        let current = config_with_local_bindings();
+        store.save_config(&current).unwrap();
+        let formats = [
+            crate::formats::Format::Toml,
+            crate::formats::Format::Json,
+            crate::formats::Format::Dotenv,
+        ];
+        for (index, format) in formats.into_iter().enumerate() {
+            let key = format!("VALUE_{index}");
+            let contents = match format {
+                crate::formats::Format::Toml => {
+                    format!("version = 1\n\n[variables]\n{key} = \"nvim\"\n")
+                }
+                crate::formats::Format::Json => format!("{{\"{key}\":\"nvim\"}}"),
+                crate::formats::Format::Dotenv => format!("{key}=nvim\n"),
+            };
+            let source = directory.path().join(format!("input-{index}"));
+            std::fs::write(&source, contents).unwrap();
+            let preview =
+                transfer(&source, &store, ConfigImportMode::Replace, format, true).unwrap();
+            assert_eq!(preview.added, 1);
+            transfer(&source, &store, ConfigImportMode::Replace, format, false).unwrap();
+            let loaded = store.load_config().unwrap();
+            assert_eq!(loaded.variables.len(), 1);
+            assert_eq!(loaded.variables[key.as_str()], "nvim");
+            assert_eq!(loaded.secrets, current.secrets);
+            assert_eq!(loaded.profiles, current.profiles);
+        }
+    }
+
+    #[test]
+    fn transfer_rejects_secret_alias_conflicts_without_writes_or_value_echo() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(StorePaths::from_root(directory.path().join("config")));
+        let current = config_with_local_bindings();
+        store.save_config(&current).unwrap();
+        let cases = [
+            ("LOCAL_SOURCE", "fixture-new-secret-a"),
+            ("PROFILE_TARGET", "fixture-new-secret-b"),
+        ];
+        let sources = cases
+            .iter()
+            .enumerate()
+            .map(|(index, (key, secret))| {
+                let source = directory.path().join(format!("conflict-{index}.env"));
+                std::fs::write(&source, format!("{key}={secret}\n")).unwrap();
+                (source, *secret)
+            })
+            .collect::<Vec<_>>();
+        for (source, _) in &sources {
+            for mode in [
+                ConfigImportMode::Replace,
+                ConfigImportMode::Merge,
+                ConfigImportMode::MergeForce,
+            ] {
+                let preview =
+                    transfer(source, &store, mode, crate::formats::Format::Dotenv, true).unwrap();
+                assert_eq!(preview.conflicts.len(), 1);
+                assert_eq!(store.load_config().unwrap(), current);
+            }
+        }
+        assert!(!store.paths().lock_file().exists());
+        for (source, secret) in &sources {
+            for mode in [
+                ConfigImportMode::Replace,
+                ConfigImportMode::Merge,
+                ConfigImportMode::MergeForce,
+            ] {
+                let error = transfer(source, &store, mode, crate::formats::Format::Dotenv, false)
+                    .unwrap_err();
+                assert_eq!(error.code(), "import_conflict");
+                let message = error.to_string();
+                assert!(message.contains("cannot be overwritten"), "{message}");
+                assert!(!message.contains(*secret), "{message}");
+                assert_eq!(store.load_config().unwrap(), current);
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_rejects_import_documents_with_local_bindings_or_template_markers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(StorePaths::from_root(directory.path().join("config")));
+        let source = directory.path().join("import.toml");
+        std::fs::write(
+            &source,
+            "version = 1\n\n[variables]\nEDITOR = \"vi\"\n\n[secrets.LOCAL_ONLY]\nsource = \"op://fixture-secret-value\"\n",
+        )
+        .unwrap();
+        let error = transfer(
+            &source,
+            &store,
+            ConfigImportMode::Replace,
+            crate::formats::Format::Toml,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid_import_config");
+        assert!(!error.to_string().contains("fixture-secret-value"));
+        assert!(!store.paths().root().exists());
+
+        std::fs::write(
+            &source,
+            "# envup-template: redacted; not restorable\nversion = 1\n\n[variables]\nEDITOR = \"<redacted>\"\n",
+        )
+        .unwrap();
+        let error = transfer(
+            &source,
+            &store,
+            ConfigImportMode::Replace,
+            crate::formats::Format::Toml,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid_import_config");
+        assert!(error.to_string().contains("not restorable"));
+    }
+
+    #[test]
+    fn transfer_dry_run_success_does_not_create_store_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("config");
+        let store = Store::new(StorePaths::from_root(&root));
+        let samples = [
+            (crate::formats::Format::Json, "{\"EDITOR\":\"nvim\"}"),
+            (crate::formats::Format::Dotenv, "EDITOR=nvim\n"),
+            (
+                crate::formats::Format::Toml,
+                "version = 1\n\n[variables]\nEDITOR = \"nvim\"\n",
+            ),
+        ];
+        for (index, (format, contents)) in samples.into_iter().enumerate() {
+            let source = directory.path().join(format!("sample-{index}"));
+            std::fs::write(&source, contents).unwrap();
+            let preview =
+                transfer(&source, &store, ConfigImportMode::Replace, format, true).unwrap();
+            assert_eq!(preview.added, 1);
+            assert!(!root.exists());
+        }
+    }
+
+    #[test]
     fn shell_import_preview_and_import_reject_secret_alias_conflicts() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(StorePaths::from_root(directory.path().join("config")));

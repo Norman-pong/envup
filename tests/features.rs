@@ -69,6 +69,59 @@ fn profile_diff_and_preview_are_value_free() {
 }
 
 #[test]
+fn imports_and_templates_preserve_local_bindings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("config");
+    let input = tmp.path().join("values.env");
+    fs::write(
+        &input,
+        "EDITOR=nvim\nEMPTY=\nAPI_TOKEN=\"fixture-secret\"\n",
+    )
+    .unwrap();
+    envup(&root)
+        .args(["import", "dotenv"])
+        .arg(&input)
+        .args(["--dry-run", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fixture-secret").not());
+    assert!(!root.exists());
+    envup(&root)
+        .args(["secret", "link", "LOCAL_ONLY", "op://vault/item/field"])
+        .assert()
+        .success();
+    envup(&root)
+        .args(["import", "dotenv"])
+        .arg(&input)
+        .assert()
+        .success();
+    envup(&root)
+        .args(["secret", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("LOCAL_ONLY"))
+        .stdout(predicate::str::contains("vault").not());
+    for format in ["toml", "json", "dotenv"] {
+        let output = envup(&root)
+            .args(["export", "--format", format, "--redacted"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("fixture-secret").not())
+            .stdout(predicate::str::contains("LOCAL_ONLY").not())
+            .get_output()
+            .stdout
+            .clone();
+        let file = tmp.path().join(format);
+        fs::write(&file, output).unwrap();
+        envup(&root)
+            .args(["import", format])
+            .arg(&file)
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
 fn ordinary_checks_and_migration_preview_are_value_free_and_do_not_create_locks() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
