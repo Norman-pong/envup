@@ -712,3 +712,388 @@ fn parse_dotenv_unquoted(input: &str) -> std::result::Result<String, String> {
     }
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+
+    fn parse_dotenv(contents: &str) -> Result<Config> {
+        parse_dotenv_with(contents, Path::new("fixture.env"), false)
+    }
+
+    fn parse_json(contents: &str) -> Result<Config> {
+        parse_json_with(contents, Path::new("fixture.json"), false)
+    }
+
+    fn sample_config() -> Config {
+        let mut config = Config::default();
+        config
+            .variables
+            .insert("EDITOR".to_owned(), "nvim".to_owned());
+        config.variables.insert("EMPTY".to_owned(), String::new());
+        config.variables.insert(
+            "MULTILINE".to_owned(),
+            "first line\nsecond line\t\"quoted\" \\ $5 `cmd` # 世界".to_owned(),
+        );
+        config
+            .variables
+            .insert("API_TOKEN".to_owned(), "fixture-secret-value".to_owned());
+        config.sensitive.insert("API_TOKEN".to_owned(), true);
+        config
+            .notes
+            .insert("EDITOR".to_owned(), "Default editor".to_owned());
+        config
+    }
+
+    #[test]
+    fn format_names_are_lowercase() {
+        assert_eq!(Format::Toml.name(), "toml");
+        assert_eq!(Format::Json.name(), "json");
+        assert_eq!(Format::Dotenv.name(), "dotenv");
+    }
+
+    #[test]
+    fn dotenv_parses_common_literals_without_evaluation() {
+        let config = parse_dotenv(
+            "EDITOR=nvim\nEMPTY=\nexport SPACED=\"hello world\"\nSINGLE='$HOME $(touch nope) `cmd`'\nESCAPED=\"a\\n\\t\\\"b\\\\c\\$HOME \\u0041\"\nINLINE=value # comment\nHASH=abc#def\nUNQUOTED=hello world\nUNICODE=\"你好 🌍\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.variables["EDITOR"], "nvim");
+        assert_eq!(config.variables["EMPTY"], "");
+        assert_eq!(config.variables["SPACED"], "hello world");
+        assert_eq!(config.variables["SINGLE"], "$HOME $(touch nope) `cmd`");
+        assert_eq!(config.variables["ESCAPED"], "a\n\t\"b\\c$HOME A");
+        assert_eq!(config.variables["INLINE"], "value");
+        assert_eq!(config.variables["HASH"], "abc#def");
+        assert_eq!(config.variables["UNQUOTED"], "hello world");
+        assert_eq!(config.variables["UNICODE"], "你好 🌍");
+    }
+
+    #[test]
+    fn dotenv_rejects_expansion_duplicates_and_invalid_lines_without_echoing_values() {
+        for contents in [
+            "A=$HOME\n",
+            "A=\"$(touch nope)\"\n",
+            "A=`touch nope`\n",
+            "A=\"unterminated\n",
+            "A='unterminated\n",
+            "A=\"a\\q\"\n",
+            "A=hello \"quoted\"\n",
+            "A=value\nA=second-fixture-secret\n",
+            "1BAD=value\n",
+            "MISSING\n",
+            "A=\"value\" trailing-fixture-secret\n",
+            "A=value\0fixture-secret\n",
+        ] {
+            let error = parse_dotenv(contents).unwrap_err();
+            assert_eq!(error.code(), "invalid_import_config", "{contents:?}");
+            let message = error.to_string();
+            assert!(!message.contains("second-fixture-secret"), "{message}");
+            assert!(!message.contains("fixture-secret"), "{message}");
+            assert!(!message.contains("nope"), "{message}");
+        }
+    }
+
+    #[test]
+    fn dotenv_rejects_case_insensitive_duplicates_on_windows() {
+        let error =
+            parse_dotenv_with("Path=one\nPATH=two\n", Path::new("fixture.env"), true).unwrap_err();
+        assert_eq!(error.code(), "invalid_import_config");
+        let result = parse_dotenv("Path=one\nPATH=two\n");
+        if cfg!(windows) {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().variables.len(), 2);
+        }
+    }
+
+    #[test]
+    fn dotenv_round_trips_newlines_and_special_characters() {
+        let mut config = sample_config();
+        config
+            .variables
+            .insert("CONTROL".to_owned(), "before\u{1}\u{7f}after".to_owned());
+        let encoded = encode_dotenv(&config.variables);
+        let decoded = parse_dotenv(&encoded).unwrap();
+        assert_eq!(decoded.variables, config.variables);
+        assert_eq!(encoded.lines().count(), config.variables.len());
+        assert!(encoded.contains("EDITOR=nvim\n"));
+        assert!(encoded.contains("EMPTY=\n"));
+        assert!(encoded.contains("\\n"));
+    }
+
+    #[test]
+    fn json_parses_flat_map_and_full_config() {
+        let flat =
+            parse_json(r#"{"EDITOR":"nvim","EMPTY":"","MULTILINE":"a\nb","UNICODE":"世界"}"#)
+                .unwrap();
+        assert_eq!(flat.version, FORMAT_VERSION);
+        assert_eq!(flat.variables["EDITOR"], "nvim");
+        assert_eq!(flat.variables["EMPTY"], "");
+        assert_eq!(flat.variables["MULTILINE"], "a\nb");
+        assert_eq!(flat.variables["UNICODE"], "世界");
+        assert!(flat.sensitive.is_empty());
+        assert!(flat.notes.is_empty());
+
+        let version_like = parse_json(r#"{"version":"1.2"}"#).unwrap();
+        assert_eq!(version_like.variables["version"], "1.2");
+
+        let full = parse_json(
+            r#"{"version":1,"variables":{"EDITOR":"nvim","EMPTY":"","MULTILINE":"first line\nsecond line\t\"quoted\" \\ $5 `cmd` # 世界","API_TOKEN":"fixture-secret-value"},"sensitive":{"API_TOKEN":true},"notes":{"EDITOR":"Default editor"}}"#,
+        )
+        .unwrap();
+        assert_eq!(full, sample_config());
+    }
+
+    #[test]
+    fn json_round_trips_full_config() {
+        let encoded = encode_full(&sample_config(), Format::Json).unwrap();
+        let decoded = parse_json(&encoded).unwrap();
+        assert_eq!(decoded, sample_config());
+        assert!(encoded.ends_with('\n'));
+        assert!(!encoded.contains("secrets"));
+        assert!(!encoded.contains("profiles"));
+    }
+
+    #[test]
+    fn json_rejects_duplicate_keys_and_invalid_input_without_echoing_scalars() {
+        for contents in [
+            r#"{"API_TOKEN":"first","API_TOKEN":"second-fixture-secret"}"#,
+            r#"{"version":1,"variables":{"A":"one","A":"second-fixture-secret"}}"#,
+            r#"{"version":1,"variables":{"A":"x"},"sensitive":{"A":true,"A":false}}"#,
+            r#"{"version":1,"variables":{"A":"x"},"notes":{"A":"one","A":"second-fixture-secret"}}"#,
+            r#"{"version":1,"variables":{"A":12345}}"#,
+            r#"{"version":1,"variables":{"A":["fixture-array-secret"]}}"#,
+            r#"{"version":1,"variables":{"A":"x"},"sensitive":{"A":"fixture-sensitive-secret"}}"#,
+            r#"{"version":"fixture-version-secret","variables":{}}"#,
+            r#"{"version":1,"secrets":{"A":{"source":"op://fixture-secret"}}}"#,
+            r#"{"version":1,"secrets":{},"variables":{}}"#,
+            r#"{"version":1,"profiles":{},"variables":{}}"#,
+            r#"{"version":1,"profiles":{"dev":{}},"variables":{}}"#,
+            r#"{"version":1,"variables":{"1BAD":"fixture-secret"}}"#,
+            r#"{"EDITOR":12345}"#,
+            r#"{"EDITOR":["fixture-array-secret"]}"#,
+            r#"["fixture-array-secret"]"#,
+            r#"{"EDITOR": "nvim",}"#,
+        ] {
+            let error = parse_json(contents).unwrap_err();
+            assert_eq!(error.code(), "invalid_import_config", "{contents}");
+            let message = error.to_string();
+            assert!(!message.contains("fixture-secret"), "{message}");
+            assert!(!message.contains("12345"), "{message}");
+            assert!(!message.contains("fixture-array-secret"), "{message}");
+            assert!(!message.contains("fixture-sensitive-secret"), "{message}");
+            assert!(!message.contains("fixture-version-secret"), "{message}");
+        }
+    }
+
+    #[test]
+    fn json_rejects_case_insensitive_duplicate_variables_on_windows() {
+        let error = parse_json_with(
+            r#"{"Path":"one","PATH":"two"}"#,
+            Path::new("fixture.json"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid_import_config");
+        let result = parse_json(r#"{"Path":"one","PATH":"two"}"#);
+        if cfg!(windows) {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().variables.len(), 2);
+        }
+        let error = parse_json_with(
+            r#"{"version":1,"variables":{"Path":"one","PATH":"two"}}"#,
+            Path::new("fixture.json"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid_import_config");
+    }
+
+    #[test]
+    fn export_excludes_secrets_and_profiles() {
+        let config: Config = toml::from_str(
+            "version = 1\n\n[variables]\nEDITOR = \"nvim\"\n\n[secrets.LOCAL_ONLY]\nsource = \"op://vault/item/field\"\n\n[profiles.dev]\n",
+        )
+        .unwrap();
+        for format in [Format::Toml, Format::Json, Format::Dotenv] {
+            let output = encode(&config, format, ExportStyle::Full).unwrap();
+            assert!(!output.contains("LOCAL_ONLY"), "{output}");
+            assert!(!output.contains("vault"), "{output}");
+            assert!(!output.contains("profiles"), "{output}");
+            assert!(!output.contains("dev"), "{output}");
+            assert!(output.contains("EDITOR"));
+        }
+    }
+
+    #[test]
+    fn export_formats_redact_values_and_mark_templates_unrestorable() {
+        let config = sample_config();
+        let toml = encode(&config, Format::Toml, ExportStyle::Redacted).unwrap();
+        assert!(!toml.contains("fixture-secret-value"));
+        assert!(!toml.contains("Default editor"));
+        assert!(toml.contains("<redacted>"));
+        assert!(toml.contains(TEMPLATE_HEADER));
+        assert!(parse_dotenv(&toml).is_err());
+
+        let json = encode(&config, Format::Json, ExportStyle::Redacted).unwrap();
+        assert!(!json.contains("fixture-secret-value"));
+        assert!(!json.contains("Default editor"));
+        assert!(json.contains(TEMPLATE_FIELD));
+        assert!(parse_json(&json).is_err());
+
+        let dotenv = encode(&config, Format::Dotenv, ExportStyle::Redacted).unwrap();
+        assert!(!dotenv.contains("fixture-secret-value"));
+        assert!(!dotenv.contains("Default editor"));
+        assert!(dotenv.starts_with(TEMPLATE_HEADER));
+        assert!(parse_dotenv(&dotenv).is_err());
+
+        let keys = encode(&config, Format::Json, ExportStyle::KeysOnly).unwrap();
+        assert!(keys.contains("EDITOR"));
+        assert!(!keys.contains("nvim"));
+        assert!(!keys.contains("fixture-secret-value"));
+        assert!(!keys.contains("Default editor"));
+        assert!(keys.contains("keys-only; not restorable"));
+        assert!(parse_json(&keys).is_err());
+
+        let keys_toml = encode(&config, Format::Toml, ExportStyle::KeysOnly).unwrap();
+        assert!(!keys_toml.contains("nvim"));
+        assert!(!keys_toml.contains("Default editor"));
+        assert!(keys_toml.contains(TEMPLATE_HEADER));
+        let keys_dotenv = encode(&config, Format::Dotenv, ExportStyle::KeysOnly).unwrap();
+        assert!(!keys_dotenv.contains("nvim"));
+        assert!(!keys_dotenv.contains("Default editor"));
+        assert!(parse_dotenv(&keys_dotenv).is_err());
+    }
+
+    #[test]
+    fn redacted_ignores_false_override_and_keys_only_hides_all_values() {
+        let mut config = sample_config();
+        config.sensitive.insert("API_TOKEN".to_owned(), false);
+        config.variables.insert(
+            "PLAIN_OVERRIDE".to_owned(),
+            "plain-fixture-value".to_owned(),
+        );
+        config.sensitive.insert("PLAIN_OVERRIDE".to_owned(), true);
+        config
+            .variables
+            .insert("ORDINARY".to_owned(), "ordinary-fixture-value".to_owned());
+        for format in [Format::Toml, Format::Json, Format::Dotenv] {
+            let redacted = encode(&config, format, ExportStyle::Redacted).unwrap();
+            assert!(!redacted.contains("fixture-secret-value"), "{redacted}");
+            assert!(!redacted.contains("plain-fixture-value"), "{redacted}");
+            assert!(!redacted.contains("Default editor"), "{redacted}");
+            assert!(redacted.contains(REDACTED), "{redacted}");
+            assert!(redacted.contains("ORDINARY"), "{redacted}");
+            assert!(redacted.contains("ordinary-fixture-value"), "{redacted}");
+
+            let keys = encode(&config, format, ExportStyle::KeysOnly).unwrap();
+            assert!(keys.contains("API_TOKEN"), "{keys}");
+            assert!(keys.contains("ORDINARY"), "{keys}");
+            assert!(!keys.contains("fixture-secret-value"), "{keys}");
+            assert!(!keys.contains("plain-fixture-value"), "{keys}");
+            assert!(!keys.contains("ordinary-fixture-value"), "{keys}");
+            assert!(!keys.contains("nvim"), "{keys}");
+            assert!(!keys.contains("Default editor"), "{keys}");
+        }
+    }
+
+    #[test]
+    fn template_marker_is_limited_to_leading_comment_block() {
+        let multiline = "version = 1\n\n[variables]\nMULTILINE = \"\"\"first\n# envup-template: redacted; not restorable\nsecond\"\"\"\n";
+        assert!(!has_template_marker(multiline));
+        assert!(toml::from_str::<Config>(multiline).is_ok());
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        let source = directory.path().join("multiline.toml");
+        std::fs::write(&source, multiline).unwrap();
+        let preview = crate::migrate::preview_import_config(
+            &source,
+            &store,
+            crate::migrate::ConfigImportMode::Replace,
+        )
+        .unwrap();
+        assert_eq!(preview.added, 1);
+
+        assert!(has_template_marker(
+            "# envup-template: keys-only; not restorable\nEDITOR=nvim\n"
+        ));
+        assert!(has_template_marker(
+            "# note\n\n# envup-template: redacted; not restorable\nversion = 1\n"
+        ));
+        assert!(!has_template_marker(
+            "EDITOR=nvim\n# envup-template: later comment\n"
+        ));
+    }
+
+    #[test]
+    fn export_round_trips_full_formats_through_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path().join("config")));
+        store.save_config(&sample_config()).unwrap();
+        let args = |format| ExportArgs {
+            format,
+            redacted: false,
+            keys_only: false,
+        };
+        let toml = export(&store, args(Format::Toml)).unwrap().message;
+        let json = export(&store, args(Format::Json)).unwrap().message;
+        let dotenv = export(&store, args(Format::Dotenv)).unwrap().message;
+        let decoded_toml: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(decoded_toml, sample_config());
+        assert_eq!(parse_json(&json).unwrap(), sample_config());
+        let decoded_dotenv = parse_dotenv(&dotenv).unwrap();
+        assert_eq!(decoded_dotenv.variables, sample_config().variables);
+        assert!(!dotenv.contains("Default editor"));
+    }
+
+    #[test]
+    fn templates_are_value_free_and_rejected_by_import() {
+        for (name, expected) in [
+            ("ssh", "SSH_AUTH_SOCK"),
+            ("postgres", "PGPASSWORD"),
+            ("openai", "OPENAI_API_KEY"),
+            ("github", "GITHUB_TOKEN"),
+            ("DOCKER", "DOCKER_HOST"),
+        ] {
+            let outcome = template(name).unwrap();
+            assert!(outcome.message.contains(expected), "{name}");
+            assert!(outcome.message.contains("not restorable"));
+            assert!(outcome.message.contains("not for import"));
+            assert!(outcome.message.contains("envup set"));
+            assert!(outcome.message.contains("envup secret"));
+            assert!(!outcome.message.to_ascii_lowercase().contains("fill"));
+            assert!(
+                outcome
+                    .message
+                    .lines()
+                    .all(|line| { line.starts_with('#') || line.ends_with('=') })
+            );
+            assert_eq!(
+                parse_dotenv(&outcome.message).unwrap_err().code(),
+                "invalid_import_config"
+            );
+        }
+        let error = template("unknown").unwrap_err();
+        assert_eq!(error.code(), "unknown_template");
+        assert!(error.to_string().contains("available templates"));
+    }
+
+    #[test]
+    fn export_rejects_conflicting_template_flags() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(directory.path()));
+        let error = export(
+            &store,
+            ExportArgs {
+                format: Format::Json,
+                redacted: true,
+                keys_only: true,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be used together"));
+    }
+}
