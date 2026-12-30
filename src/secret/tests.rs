@@ -177,6 +177,72 @@ fn session_failure_is_recoverable_without_opening_the_vault() {
 }
 
 #[test]
+fn audit_tracks_session_and_credential_cleanup_independently_after_rotation() {
+    for cleanup_first in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(tmp.path()));
+        let platform = FakePlatform::default();
+        let vault = Vault::default();
+        let tx = transaction::Transaction {
+            store: &store,
+            backend: &vault,
+        };
+        ordinary(&store, &platform);
+        run(&store, migration(), &platform, false, &vault).unwrap();
+        vault.fail.set("remove");
+        let error = tx
+            .set("API_TOKEN", Metadata::default(), "fixture-rotated")
+            .unwrap_err();
+        assert_eq!(error.code(), "cleanup_pending");
+        vault.fail.set("");
+        crate::app::restore(&store, &platform).unwrap();
+
+        let inspect_pending = |session: bool, credential: bool| {
+            let report = crate::inspection::audit(&store, true, true).unwrap();
+            assert!(!report.message.contains("fixture"));
+            assert!(!report.message.contains("native:"));
+            let json: serde_json::Value = serde_json::from_str(&report.message).unwrap();
+            let issues = json["issues"].as_array().unwrap();
+            assert_eq!(issues.len(), session as usize + credential as usize);
+            assert_eq!(
+                report.exit_code,
+                Some(if session || credential { 3 } else { 0 })
+            );
+            for (issue, expected) in [
+                ("session_cleanup_pending", session),
+                ("credential_cleanup_pending", credential),
+            ] {
+                assert_eq!(issues.iter().any(|entry| entry["issue"] == issue), expected);
+            }
+        };
+        inspect_pending(true, true);
+        for cleanup in [cleanup_first, !cleanup_first] {
+            if cleanup {
+                tx.cleanup().unwrap();
+            } else {
+                let sync = Command::Sync {
+                    dry_run: false,
+                    json: false,
+                };
+                let outcome = execute(sync, &store, &platform, true).unwrap();
+                assert!(outcome.shell.unwrap().unset.contains("API_TOKEN"));
+            }
+            if cleanup == cleanup_first {
+                inspect_pending(cleanup, !cleanup);
+            }
+        }
+        inspect_pending(false, false);
+        assert_eq!(vault.reads.get(), 2);
+        assert_eq!(vault.values.borrow().len(), 1);
+        let config = store.load_config().unwrap();
+        assert_eq!(
+            resolve(&config, "API_TOKEN", &vault).unwrap().as_str(),
+            "fixture-rotated"
+        );
+    }
+}
+
+#[test]
 fn interrupted_rotation_and_unset_never_delete_the_current_binding() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::new(Paths::from_root(tmp.path()));
