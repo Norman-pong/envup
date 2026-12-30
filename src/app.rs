@@ -100,6 +100,7 @@ pub fn execute(
             shell_assisted,
             &crate::credential::Native,
         ),
+        Command::Profile { command } => crate::profile::run(store, command),
         Command::List {
             issues,
             json,

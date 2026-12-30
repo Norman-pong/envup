@@ -103,6 +103,11 @@ pub enum Command {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    #[command(about = "Manage explicitly selected execution profiles")]
+    Profile {
+        #[command(subcommand)]
+        command: crate::profile::ProfileCommand,
+    },
     #[command(about = "Show synchronization status")]
     List {
         #[arg(long, help = "Show only synchronization issues")]
@@ -213,6 +218,7 @@ impl Command {
     fn json_output(&self) -> bool {
         match self {
             Self::Get { json, .. } | Self::Status { json, .. } | Self::List { json, .. } => *json,
+            Self::Profile { command } => command.json_output(),
             Self::Secret { command } => command.json_output(),
             Self::Import { command } => command.json_output(),
             _ => false,
@@ -316,7 +322,10 @@ pub fn main_entry() -> i32 {
 }
 
 fn run_normal(args: Vec<OsString>) -> i32 {
-    let private = matches!(args.get(1).and_then(|s| s.to_str()), Some("secret"));
+    let private = matches!(
+        args.get(1).and_then(|s| s.to_str()),
+        Some("secret" | "profile")
+    );
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) if private && error.use_stderr() => {
