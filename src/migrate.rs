@@ -181,6 +181,15 @@ fn import_conflict_error(current: &Config, key: &str, case_insensitive: bool) ->
 fn parse_config_file(path: &Path) -> Result<Config> {
     let contents = std::fs::read_to_string(path)
         .map_err(|error| io("cannot read TOML config", path, error))?;
+    if crate::formats::has_template_marker(&contents) {
+        return Err(Error::coded(
+            "invalid_import_config",
+            format!(
+                "invalid TOML config {}: templates are not restorable; export without --redacted or --keys-only to restore",
+                path.display()
+            ),
+        ));
+    }
     let config: Config = toml::from_str(&contents).map_err(|error| {
         let location = error
             .span()

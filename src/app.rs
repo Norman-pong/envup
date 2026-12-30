@@ -107,6 +107,7 @@ pub fn execute(
             fail_on_issues,
         } => crate::inspection::audit(store, json, fail_on_issues),
         Command::Check(args) => crate::inspection::check(store, args, &crate::credential::Native),
+        Command::Template { name } => crate::formats::template(&name),
         Command::List {
             issues,
             json,
@@ -170,10 +171,7 @@ pub fn execute(
                 import_environment(shell, &path, store, skip_path, dry_run, json)
             }
         },
-        Command::Export => {
-            let config = store.load_config()?;
-            Ok(Outcome::plain(crate::migrate::export_config(&config)?))
-        }
+        Command::Export(args) => crate::formats::export(store, args),
         Command::Uninstall { shell, dry_run } => uninstall(store, platform, shell, dry_run),
     }
 }

@@ -9,6 +9,7 @@ use clap_complete::env::EnvCompleter;
 use crate::app;
 use crate::config::{Config, State, Store, managed_keys_for_platform};
 use crate::error::{Error, Result};
+use crate::formats::ExportArgs;
 use crate::platform;
 use crate::secret::SecretCommand;
 use crate::shell::{self, ShellKind, ShellSnapshot};
@@ -114,6 +115,8 @@ pub enum Command {
     },
     #[command(about = "Check required variable names and credential metadata")]
     Check(crate::inspection::CheckArgs),
+    #[command(about = "Print a configuration template for ssh, postgres, openai, github or docker")]
+    Template { name: String },
     #[command(about = "Show synchronization status")]
     List {
         #[arg(long, help = "Show only synchronization issues")]
@@ -163,8 +166,8 @@ pub enum Command {
         #[command(subcommand)]
         command: ImportCommand,
     },
-    #[command(about = "Export the authoritative config as TOML")]
-    Export,
+    #[command(about = "Export ordinary variables (plaintext by default)")]
+    Export(ExportArgs),
     #[command(about = "Remove envup integration and managed session variables")]
     Uninstall {
         #[arg(
