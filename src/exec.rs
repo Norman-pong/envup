@@ -1333,4 +1333,113 @@ mod tests {
         assert!(error.to_string().contains("not registered"));
         assert!(!root.exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_applies_managed_values_and_preserves_exit_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let output_path = directory.path().join("child-output");
+        let store = Store::new(crate::config::Paths::from_root(
+            directory.path().join("store"),
+        ));
+        let mut config = Config::default();
+        config.variables.insert(
+            "ENVUP_EXEC_UNIT_VALUE".to_owned(),
+            "fixture-value".to_owned(),
+        );
+        store.save_config(&config).unwrap();
+
+        let script = "printf '%s' \"$ENVUP_EXEC_UNIT_VALUE\" > \"$1\"; exit 7";
+        let raw = args(&["/bin/sh", "-c", script, "sh", output_path.to_str().unwrap()]);
+        let outcome = run(&store, raw, false).unwrap();
+        assert_eq!(outcome.message, "");
+        assert_eq!(outcome.exit_code, Some(7));
+        assert_eq!(
+            std::fs::read_to_string(output_path).unwrap(),
+            "fixture-value"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_exec_removes_inherited_variables_and_keeps_explicit_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let output_path = directory.path().join("clean-output");
+        let store = Store::new(crate::config::Paths::from_root(
+            directory.path().join("store"),
+        ));
+        store.save_config(&Config::default()).unwrap();
+
+        let script = "printf '%s|%s' \"$ENVUP_CLEAN_UNIT\" \"${HOME-unset}\" > \"$1\"";
+        let mut raw = args(&["/bin/sh", "-c", script, "sh", output_path.to_str().unwrap()]);
+        raw.clean = true;
+        raw.env = vec!["ENVUP_CLEAN_UNIT=clean-fixture".to_owned()];
+        let outcome = run(&store, raw, false).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(
+            std::fs::read_to_string(output_path).unwrap(),
+            "clean-fixture|unset"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_writer_streams_exact_bytes_and_reclaims_the_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let output_path = directory.path().join("stdin-output");
+        let script = "cat > \"$1\"";
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script, "sh", output_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let value = Zeroizing::new("first line\nsecond\tline".to_owned());
+        let status = run_child(&mut child, Some(value)).unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read(output_path).unwrap(),
+            b"first line\nsecond\tline".to_vec()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_writer_handles_early_child_exit_without_hanging_or_failing() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 9"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let value = Zeroizing::new("fixture".repeat(200_000));
+        let status = run_child(&mut child, Some(value)).unwrap();
+        assert_eq!(status.code(), Some(9));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_stdin_is_reported_even_if_the_child_succeeds() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let value = Zeroizing::new("fixture".repeat(200_000));
+        let error = run_child(&mut child, Some(value)).unwrap_err();
+        assert_eq!(error.code(), "exec_failed");
+        assert!(!error.to_string().contains("fixture"));
+    }
+
+    #[test]
+    fn exit_status_code_is_reused_for_exec_outcome() {
+        let status = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 5"]).status().unwrap()
+        } else {
+            Command::new("/bin/sh")
+                .args(["-c", "exit 5"])
+                .status()
+                .unwrap()
+        };
+        let outcome = Outcome::plain(String::new()).with_exit_code(exit_status_code(status));
+        assert_eq!(outcome.exit_code, Some(5));
+    }
 }
