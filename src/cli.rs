@@ -87,17 +87,7 @@ pub enum Command {
         about = "Run a command with the managed environment",
         after_help = "Example: envup exec -- python script.py"
     )]
-    Exec {
-        #[arg(
-            required = true,
-            num_args = 1..,
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "COMMAND",
-            help = "Command and arguments to execute"
-        )]
-        command: Vec<OsString>,
-    },
+    Exec(crate::exec::ExecArgs),
     #[command(about = "Manage private variables in the system credential store")]
     Secret {
         #[command(subcommand)]
@@ -225,6 +215,7 @@ impl Command {
     fn json_output(&self) -> bool {
         match self {
             Self::Get { json, .. } | Self::Status { json, .. } | Self::List { json, .. } => *json,
+            Self::Exec(args) => args.json,
             Self::Diff { json, .. } => *json,
             Self::Profile { command } => command.json_output(),
             Self::Secret { command } => command.json_output(),
@@ -332,7 +323,7 @@ pub fn main_entry() -> i32 {
 fn run_normal(args: Vec<OsString>) -> i32 {
     let private = matches!(
         args.get(1).and_then(|s| s.to_str()),
-        Some("secret" | "profile")
+        Some("secret" | "exec" | "profile")
     );
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,

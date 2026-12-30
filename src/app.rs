@@ -34,7 +34,7 @@ impl Outcome {
         }
     }
 
-    fn with_exit_code(mut self, exit_code: i32) -> Self {
+    pub(crate) fn with_exit_code(mut self, exit_code: i32) -> Self {
         self.exit_code = Some(exit_code);
         self
     }
@@ -92,7 +92,7 @@ pub fn execute(
             platform.keys_are_case_insensitive(),
         ),
         Command::Status { key, json } => status(store, platform, key, json),
-        Command::Exec { command } => exec(store, command, platform.keys_are_case_insensitive()),
+        Command::Exec(args) => crate::exec::run(store, args, platform.keys_are_case_insensitive()),
         Command::Secret { command } => crate::secret::run(
             store,
             command,
@@ -212,43 +212,8 @@ fn get(
     )))
 }
 
-fn exec(
-    store: &Store,
-    arguments: Vec<std::ffi::OsString>,
-    case_insensitive: bool,
-) -> Result<Outcome> {
-    let Some(program) = arguments.first() else {
-        return Err(Error::coded(
-            "invalid_arguments",
-            "exec requires a command; use envup exec -- COMMAND [ARGS...]",
-        ));
-    };
-    let (config, state) = {
-        let _lock = store.lock()?;
-        let config = store.load_config()?;
-        let state = store.load_state()?;
-        (config, state)
-    };
-    let mut command = std::process::Command::new(program);
-    command.args(&arguments[1..]);
-    for key in managed_keys_for_platform(&config, &state, case_insensitive) {
-        if let Some(value) = config.variables.get(&key) {
-            command.env(key, value);
-        } else {
-            command.env_remove(key);
-        }
-    }
-    for key in config.secrets.keys() {
-        command.env_remove(key);
-    }
-    let status = command.status().map_err(|error| {
-        Error::coded("exec_failed", format!("cannot start exec command: {error}"))
-    })?;
-    Ok(Outcome::plain(String::new()).with_exit_code(exit_status_code(status)))
-}
-
 #[cfg(unix)]
-fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+pub(crate) fn exit_status_code(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
 
     if let Some(signal) = status.signal() {
@@ -258,7 +223,7 @@ fn exit_status_code(status: std::process::ExitStatus) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+pub(crate) fn exit_status_code(status: std::process::ExitStatus) -> i32 {
     raw_exit_code(status.code())
 }
 
@@ -1784,13 +1749,16 @@ pub(crate) mod tests {
         let child_store = Arc::clone(&store);
         let child = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            exec(
+            crate::exec::run(
                 &child_store,
-                vec![
-                    std::ffi::OsString::from("/bin/sh"),
-                    std::ffi::OsString::from("-c"),
-                    std::ffi::OsString::from("exit 0"),
-                ],
+                crate::exec::ExecArgs {
+                    command: vec![
+                        std::ffi::OsString::from("/bin/sh"),
+                        std::ffi::OsString::from("-c"),
+                        std::ffi::OsString::from("exit 0"),
+                    ],
+                    ..Default::default()
+                },
                 false,
             )
             .unwrap();

@@ -1,6 +1,14 @@
-use crate::config::{validate_key, validate_value};
-use crate::error::{Error, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::Write;
+use std::process::{Child, Command, ExitStatus, Stdio};
+
+use zeroize::Zeroizing;
+
+use crate::app::{Outcome, exit_status_code};
+use crate::config::{Config, State, Store, validate_key, validate_value};
+use crate::error::{Error, Result};
+
 #[derive(Debug, clap::Args, Default)]
 pub struct ExecArgs {
     #[arg(
@@ -85,6 +93,72 @@ struct ParsedArgs {
     dry_run: bool,
     json: bool,
     command: Vec<OsString>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Config,
+    Profile,
+    EnvFlag,
+}
+
+#[derive(Debug)]
+struct OrdinaryEntry {
+    key: String,
+    value: Zeroizing<String>,
+    origin: Origin,
+}
+
+#[derive(Debug)]
+enum PrivateKind {
+    ProfileSecret { credential: String },
+    Secret { credential: String },
+    Prompt,
+}
+
+impl PrivateKind {
+    fn credential(&self) -> Option<&str> {
+        match self {
+            Self::ProfileSecret { credential } | Self::Secret { credential } => {
+                Some(credential.as_str())
+            }
+            Self::Prompt => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PrivateEntry {
+    key: String,
+    kind: PrivateKind,
+}
+
+#[derive(Debug)]
+struct Plan {
+    command: Vec<OsString>,
+    clean: bool,
+    profile: Option<String>,
+    ordinary: BTreeMap<String, OrdinaryEntry>,
+    private: BTreeMap<String, PrivateEntry>,
+    keep: BTreeMap<String, String>,
+    removals: BTreeMap<String, String>,
+    secret_aliases: BTreeSet<String>,
+    parent: BTreeMap<String, OsString>,
+    stdin_from: Option<String>,
+    required: Vec<String>,
+}
+
+pub(crate) fn run(store: &Store, args: ExecArgs, case_insensitive: bool) -> Result<Outcome> {
+    let parsed = parse_args(args)?;
+    let (config, state, lock) = store.read_snapshot()?;
+    drop(lock);
+    let parent = selected_parent(&config, &parsed, case_insensitive);
+    let plan = build_plan(&config, &state, parent, &parsed, case_insensitive)?;
+    preflight_secrets(&config, &plan)?;
+    if parsed.dry_run {
+        return Ok(Outcome::plain(render_dry_run(&plan, parsed.json)));
+    }
+    execute_plan(&config, &plan)
 }
 
 fn parse_args(args: ExecArgs) -> Result<ParsedArgs> {
@@ -204,9 +278,552 @@ fn parse_key_list(flag: &str, value: Option<String>) -> Result<Option<Vec<String
     Ok(Some(keys))
 }
 
+fn selected_parent(
+    config: &Config,
+    args: &ParsedArgs,
+    case_insensitive: bool,
+) -> BTreeMap<String, OsString> {
+    let profile = args
+        .profile
+        .as_deref()
+        .and_then(|name| crate::config::lookup(&config.profiles, name));
+    let selected = args
+        .keep
+        .iter()
+        .flatten()
+        .chain(&args.require)
+        .chain(&args.prompts)
+        .chain(args.secrets.iter().map(|(key, _)| key))
+        .chain(
+            profile
+                .into_iter()
+                .flat_map(|name| config.profiles[name].secrets.keys()),
+        );
+    selected
+        .filter_map(|key| {
+            let value = std::env::var_os(key)?;
+            Some((key_id(key, case_insensitive), value))
+        })
+        .collect()
+}
+
+fn build_plan(
+    config: &Config,
+    state: &State,
+    parent: BTreeMap<String, OsString>,
+    parsed: &ParsedArgs,
+    case_insensitive: bool,
+) -> Result<Plan> {
+    let profile = parsed
+        .profile
+        .as_deref()
+        .map(|name| {
+            crate::config::lookup_for_platform(&config.profiles, name, case_insensitive)
+                .map(|key| &config.profiles[key])
+                .ok_or_else(|| profile_not_found(name))
+        })
+        .transpose()?;
+    let only_ids = parsed.only.as_ref().map(|keys| {
+        keys.iter()
+            .map(|key| key_id(key, case_insensitive))
+            .collect::<BTreeSet<_>>()
+    });
+    let secret_aliases = config
+        .secrets
+        .keys()
+        .map(|key| key_id(key, case_insensitive))
+        .collect::<BTreeSet<_>>();
+
+    let mut ordinary = BTreeMap::new();
+    for (key, value) in &config.variables {
+        let id = key_id(key, case_insensitive);
+        if only_ids
+            .as_ref()
+            .map_or(!parsed.clean, |only| only.contains(&id))
+        {
+            ordinary.insert(
+                id,
+                OrdinaryEntry {
+                    key: key.clone(),
+                    value: Zeroizing::new(value.clone()),
+                    origin: Origin::Config,
+                },
+            );
+        }
+    }
+    if let Some(profile) = profile {
+        for (key, value) in &profile.variables {
+            let id = key_id(key, case_insensitive);
+            ordinary.insert(
+                id,
+                OrdinaryEntry {
+                    key: key.clone(),
+                    value: Zeroizing::new(value.clone()),
+                    origin: Origin::Profile,
+                },
+            );
+        }
+    }
+
+    if let Some(keys) = &parsed.only {
+        for key in keys {
+            if !ordinary.contains_key(&key_id(key, case_insensitive)) {
+                return Err(Error::coded(
+                    "missing_required",
+                    format!("ordinary variable {key} is not configured"),
+                ));
+            }
+        }
+    }
+    let mut env_seen = BTreeSet::new();
+    for (key, value) in &parsed.env {
+        let id = key_id(key, case_insensitive);
+        if !env_seen.insert(id.clone()) {
+            return Err(duplicate_target(key));
+        }
+        ordinary.insert(
+            id,
+            OrdinaryEntry {
+                key: key.clone(),
+                value: Zeroizing::new(value.clone()),
+                origin: Origin::EnvFlag,
+            },
+        );
+    }
+
+    for (id, entry) in &ordinary {
+        if secret_aliases.contains(id) {
+            return Err(Error::coded(
+                "secret_conflict",
+                format!("{} conflicts with a configured private secret", entry.key),
+            ));
+        }
+    }
+
+    let mut private = BTreeMap::new();
+    let mut bind = |target: &str, kind| -> Result<()> {
+        let id = key_id(target, case_insensitive);
+        if private
+            .insert(
+                id,
+                PrivateEntry {
+                    key: target.to_owned(),
+                    kind,
+                },
+            )
+            .is_some()
+        {
+            return Err(duplicate_target(target));
+        }
+        Ok(())
+    };
+    if let Some(profile) = profile {
+        for (target, credential) in &profile.secrets {
+            bind(
+                target,
+                PrivateKind::ProfileSecret {
+                    credential: credential.clone(),
+                },
+            )?;
+        }
+    }
+    for (target, credential) in &parsed.secrets {
+        bind(
+            target,
+            PrivateKind::Secret {
+                credential: credential.clone(),
+            },
+        )?;
+    }
+    for target in &parsed.prompts {
+        bind(target, PrivateKind::Prompt)?;
+    }
+    for (id, entry) in &private {
+        if secret_aliases.contains(id)
+            && entry
+                .kind
+                .credential()
+                .is_some_and(|name| key_id(name, case_insensitive) != *id)
+        {
+            return Err(Error::coded(
+                "secret_conflict",
+                "target is registered to another private variable",
+            ));
+        }
+        if let Some(ordinary_entry) = ordinary.get(id) {
+            return Err(Error::coded(
+                "secret_conflict",
+                format!(
+                    "private target {} conflicts with ordinary variable {}",
+                    entry.key, ordinary_entry.key
+                ),
+            ));
+        }
+    }
+
+    let mut keep = BTreeMap::new();
+    if let Some(keys) = &parsed.keep {
+        for key in keys {
+            if secret_aliases.contains(&key_id(key, case_insensitive)) {
+                return Err(Error::coded(
+                    "secret_conflict",
+                    "cannot inherit a registered private name with --keep",
+                ));
+            }
+            keep.entry(key_id(key, case_insensitive))
+                .or_insert_with(|| key.clone());
+        }
+    }
+
+    let mut cleared_inherited = BTreeSet::new();
+    let mut removals = BTreeMap::new();
+    if !parsed.clean {
+        let managed = crate::config::managed_keys_for_platform(config, state, case_insensitive);
+        for key in managed.iter().chain(config.secrets.keys()) {
+            let id = key_id(key, case_insensitive);
+            if !ordinary.contains_key(&id) {
+                cleared_inherited.insert(id.clone());
+                if !private.contains_key(&id) {
+                    removals.insert(id, key.clone());
+                }
+            }
+        }
+    }
+
+    for (id, entry) in &private {
+        let inherited = if parsed.clean {
+            keep.contains_key(id) && parent.contains_key(id)
+        } else {
+            parent.contains_key(id) && !cleared_inherited.contains(id)
+        };
+        if inherited {
+            return Err(Error::coded(
+                "secret_conflict",
+                format!(
+                    "private target {} conflicts with an inherited environment variable",
+                    entry.key
+                ),
+            ));
+        }
+    }
+
+    let mut present = BTreeSet::new();
+    if parsed.clean {
+        for id in keep.keys() {
+            if parent.contains_key(id) {
+                present.insert(id.clone());
+            }
+        }
+    } else {
+        present.extend(parent.keys().cloned());
+        for id in &cleared_inherited {
+            present.remove(id);
+        }
+    }
+    present.extend(ordinary.keys().cloned());
+    present.extend(private.keys().cloned());
+    for key in &parsed.require {
+        if !present.contains(&key_id(key, case_insensitive)) {
+            return Err(Error::coded(
+                "missing_required",
+                format!("required environment variable {key} is missing"),
+            ));
+        }
+    }
+
+    Ok(Plan {
+        command: parsed.command.clone(),
+        clean: parsed.clean,
+        profile: parsed.profile.clone(),
+        ordinary,
+        private,
+        keep,
+        removals,
+        secret_aliases,
+        parent,
+        stdin_from: parsed.stdin_from.clone(),
+        required: parsed.require.clone(),
+    })
+}
+
+fn preflight_secrets(config: &Config, plan: &Plan) -> Result<()> {
+    for entry in plan.private.values() {
+        if let Some(credential) = entry.kind.credential() {
+            crate::secret::require(config, credential)?;
+        }
+    }
+    if let Some(source) = &plan.stdin_from {
+        crate::secret::require(config, source)?;
+    }
+    Ok(())
+}
+
+fn execute_plan(config: &Config, plan: &Plan) -> Result<Outcome> {
+    let mut command = Command::new(&plan.command[0]);
+    command.args(&plan.command[1..]);
+    if plan.clean {
+        command.env_clear();
+        for (id, key) in &plan.keep {
+            if plan.ordinary.contains_key(id) || plan.private.contains_key(id) {
+                continue;
+            }
+            if let Some(parent) = plan.parent.get(id) {
+                command.env(key, parent);
+            }
+        }
+    } else {
+        for key in plan.removals.values() {
+            command.env_remove(key);
+        }
+    }
+    for entry in plan.ordinary.values() {
+        command.env(&entry.key, entry.value.as_str());
+    }
+    let mut values = BTreeMap::new();
+    for source in plan
+        .private
+        .values()
+        .filter_map(|entry| entry.kind.credential())
+        .chain(plan.stdin_from.as_deref())
+    {
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            values.entry(crate::config::normalized(source))
+        {
+            slot.insert(crate::secret::resolve(
+                config,
+                source,
+                &crate::credential::Native,
+            )?);
+        }
+    }
+    for entry in plan.private.values() {
+        if let Some(source) = entry.kind.credential() {
+            let value = &values[&crate::config::normalized(source)];
+            command.env(&entry.key, value.as_str());
+        } else {
+            let value = crate::secret::prompt(&entry.key)?;
+            command.env(&entry.key, value.as_str());
+        }
+    }
+    let stdin = plan.stdin_from.as_deref().map(|source| {
+        values
+            .remove(&crate::config::normalized(source))
+            .expect("resolved stdin source")
+    });
+    drop(values);
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|error| {
+        Error::coded("exec_failed", format!("cannot start exec command: {error}"))
+    })?;
+    drop(command);
+    let status = run_child(&mut child, stdin)?;
+    Ok(Outcome::plain(String::new()).with_exit_code(exit_status_code(status)))
+}
+
+fn run_child(child: &mut Child, stdin: Option<Zeroizing<String>>) -> Result<ExitStatus> {
+    let writer = if let Some(value) = stdin {
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let result = pipe.write_all(value.as_bytes());
+                drop(pipe);
+                let _ = sender.send(result);
+            })
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::coded("exec_failed", "cannot start stdin writer"));
+        }
+        Some(receiver)
+    } else {
+        None
+    };
+    let status = child.wait().map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Error::coded(
+            "exec_failed",
+            format!("cannot wait for exec command: {error}"),
+        )
+    })?;
+    if let Some(writer) = writer
+        && let Err(error) = writer
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .map_err(|_| Error::coded("exec_failed", "stdin delivery could not be confirmed"))?
+        && (status.success() || error.kind() != std::io::ErrorKind::BrokenPipe)
+    {
+        return Err(Error::coded(
+            "exec_failed",
+            format!("cannot write exec standard input: {error}"),
+        ));
+    }
+    Ok(status)
+}
+
+fn visible_removals(plan: &Plan) -> impl Iterator<Item = &String> {
+    plan.removals
+        .iter()
+        .filter(|(id, _)| !plan.secret_aliases.contains(*id))
+        .map(|(_, name)| name)
+}
+
+fn render_dry_run(plan: &Plan, json: bool) -> String {
+    if json {
+        return render_json(plan);
+    }
+    let mut output = String::from("Dry run: no changes made.\n");
+    output.push_str(&format!("Program: {}\n", display_os(&plan.command[0])));
+    if let Some(profile) = &plan.profile {
+        output.push_str(&format!("Profile: {profile}\n"));
+    }
+    if plan.clean {
+        output.push_str("Environment: clean\n");
+    } else {
+        output.push_str("Environment: inherit parent\n");
+    }
+    for (id, keep) in &plan.keep {
+        if plan.ordinary.contains_key(id) || plan.private.contains_key(id) {
+            continue;
+        }
+        if plan.parent.contains_key(id) {
+            output.push_str(&format!("  inherit {keep}\n"));
+        } else {
+            output.push_str(&format!("  keep {keep} (not present)\n"));
+        }
+    }
+    for key in visible_removals(plan) {
+        output.push_str(&format!("  remove {key}\n"));
+    }
+    for entry in plan.ordinary.values() {
+        let origin = match entry.origin {
+            Origin::Config => "config",
+            Origin::Profile => "profile",
+            Origin::EnvFlag => "--env",
+        };
+        output.push_str(&format!("  set {} ({origin})\n", entry.key));
+    }
+    for entry in plan.private.values() {
+        match &entry.kind {
+            PrivateKind::ProfileSecret { .. } => {
+                output.push_str(&format!("  secret {} (profile)\n", entry.key));
+            }
+            PrivateKind::Secret { .. } => {
+                output.push_str(&format!("  secret {} (--secret)\n", entry.key));
+            }
+            PrivateKind::Prompt => {
+                output.push_str(&format!("  prompt {} (--prompt)\n", entry.key));
+            }
+        }
+    }
+    if plan.stdin_from.is_some() {
+        output.push_str("  stdin from secret\n");
+    }
+    for key in &plan.required {
+        output.push_str(&format!("  require {key}\n"));
+    }
+    output
+}
+
+fn render_json(plan: &Plan) -> String {
+    let mut environment = Vec::new();
+    for (id, keep) in &plan.keep {
+        if plan.ordinary.contains_key(id) || plan.private.contains_key(id) {
+            continue;
+        }
+        let available = plan.parent.contains_key(id);
+        environment.push(serde_json::json!({
+            "action": if available { "inherit" } else { "keep" },
+            "key": keep,
+            "available": available,
+        }));
+    }
+    for key in visible_removals(plan) {
+        environment.push(serde_json::json!({
+            "action": "remove",
+            "key": key,
+        }));
+    }
+    for entry in plan.ordinary.values() {
+        let source = match entry.origin {
+            Origin::Config => "config",
+            Origin::Profile => "profile",
+            Origin::EnvFlag => "--env",
+        };
+        environment.push(serde_json::json!({
+            "action": "set",
+            "key": entry.key,
+            "source": source,
+        }));
+    }
+    for entry in plan.private.values() {
+        match &entry.kind {
+            PrivateKind::ProfileSecret { .. } => environment.push(serde_json::json!({
+                "action": "secret",
+                "key": entry.key,
+                "source": "profile",
+            })),
+            PrivateKind::Secret { .. } => environment.push(serde_json::json!({
+                "action": "secret",
+                "key": entry.key,
+                "source": "--secret",
+            })),
+            PrivateKind::Prompt => environment.push(serde_json::json!({
+                "action": "prompt",
+                "key": entry.key,
+                "source": "--prompt",
+            })),
+        }
+    }
+    let output = serde_json::json!({
+        "schema": 1,
+        "dry_run": true,
+        "ok": true,
+        "clean": plan.clean,
+        "profile": plan.profile,
+        "program": display_os(&plan.command[0]),
+        "environment": environment,
+        "stdin_from": plan.stdin_from.is_some(),
+        "required": plan.required,
+    });
+    format!("{output}\n")
+}
+
+fn display_os(value: &OsString) -> String {
+    let mut output = String::new();
+    for character in value.to_string_lossy().chars() {
+        if character.is_control() {
+            output.extend(character.escape_default());
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn key_id(key: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        key.to_ascii_uppercase()
+    } else {
+        key.to_owned()
+    }
+}
+
+fn duplicate_target(key: &str) -> Error {
+    Error::coded("duplicate_target", format!("duplicate exec target: {key}"))
+}
+
+fn profile_not_found(name: &str) -> Error {
+    Error::coded("profile_not_found", format!("profile {name} not found"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn args(command: &[&str]) -> ExecArgs {
         ExecArgs {
             command: command.iter().copied().map(OsString::from).collect(),
