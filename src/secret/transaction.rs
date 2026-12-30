@@ -145,6 +145,16 @@ impl Transaction<'_> {
             }
             return Ok(Outcome::plain(format!("{key} already absent.\n")));
         };
+        if config.profiles.values().any(|p| {
+            p.secrets
+                .values()
+                .any(|s| normalized(s) == normalized(&name))
+        }) {
+            return Err(Error::coded(
+                "secret_in_use",
+                format!("{name} is bound to a profile; remove the binding first"),
+            ));
+        }
         let binding = config.secrets.remove(&name).expect("validated binding");
         if let Some(id) = binding.source.strip_prefix("native:") {
             state.credential_cleanup.insert(id.to_owned());

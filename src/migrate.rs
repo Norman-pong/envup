@@ -194,7 +194,7 @@ fn parse_config_file(path: &Path) -> Result<Config> {
             ),
         )
     })?;
-    if !config.secrets.is_empty() {
+    if !config.secrets.is_empty() || !config.profiles.is_empty() {
         return Err(Error::coded(
             "invalid_import_config",
             format!(
@@ -310,7 +310,7 @@ fn apply_import_config(
     }
     Config {
         secrets: current.secrets.clone(),
-
+        profiles: current.profiles.clone(),
         ..imported.clone()
     }
 }
@@ -325,6 +325,9 @@ fn existing_config_key<'a>(
 
 fn secret_alias_exists(config: &Config, key: &str, case_insensitive: bool) -> bool {
     crate::config::lookup_for_platform(&config.secrets, key, case_insensitive).is_some()
+        || config.profiles.values().any(|profile| {
+            crate::config::lookup_for_platform(&profile.secrets, key, case_insensitive).is_some()
+        })
 }
 
 fn import_plan(
@@ -1052,5 +1055,64 @@ export LITERAL='$HOME $(touch nope) `touch nope`'
         assert_eq!(merged.variables["Path"], "new");
         assert_eq!(merged.notes["Path"], "imported");
         assert!(!merged.variables.contains_key("PATH"));
+    }
+
+    fn config_with_local_bindings() -> Config {
+        toml::from_str(
+            "version = 1\n\n[variables]\nLOCAL = \"keep\"\n\n[secrets.LOCAL_SOURCE]\nsource = \"op://vault/item/field\"\n\n[profiles.dev.secrets]\nPROFILE_TARGET = \"LOCAL_SOURCE\"\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn config_import_plan_rejects_secret_and_profile_alias_conflicts() {
+        let current = config_with_local_bindings();
+        let mut imported = Config::default();
+        imported
+            .variables
+            .insert("LOCAL_SOURCE".to_owned(), "new-secret-value".to_owned());
+        imported
+            .variables
+            .insert("PROFILE_TARGET".to_owned(), "new-secret-value".to_owned());
+        for mode in [
+            ConfigImportMode::Replace,
+            ConfigImportMode::Merge,
+            ConfigImportMode::MergeForce,
+        ] {
+            let preview = config_import_plan(&current, &imported, mode, false);
+            assert_eq!(preview.conflicts, vec!["LOCAL_SOURCE", "PROFILE_TARGET"]);
+        }
+
+        let mut aliased = Config::default();
+        aliased
+            .variables
+            .insert("local_source".to_owned(), "new".to_owned());
+        let preview = config_import_plan(&current, &aliased, ConfigImportMode::MergeForce, true);
+        assert_eq!(preview.conflicts, vec!["local_source"]);
+        let preview = config_import_plan(&current, &aliased, ConfigImportMode::MergeForce, false);
+        assert_eq!(preview.added, 1);
+        assert!(preview.conflicts.is_empty());
+    }
+
+    #[test]
+    fn shell_import_preview_and_import_reject_secret_alias_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(StorePaths::from_root(directory.path().join("config")));
+        let current = config_with_local_bindings();
+        store.save_config(&current).unwrap();
+        let source = directory.path().join("vars.fish");
+        std::fs::write(
+            &source,
+            "set -gx LOCAL_SOURCE new-secret-value\nset -gx PROFILE_TARGET other-secret-value\n",
+        )
+        .unwrap();
+        let preview = preview_import_shell(ImportShell::Fish, &source, &store, false).unwrap();
+        assert_eq!(preview.conflicts, vec!["LOCAL_SOURCE", "PROFILE_TARGET"]);
+        assert_eq!(preview.added, 0);
+        assert!(!store.paths().lock_file().exists());
+        let error = import_shell(ImportShell::Fish, &source, &store, false).unwrap_err();
+        assert_eq!(error.code(), "import_conflict");
+        assert!(!error.to_string().contains("new-secret-value"));
+        assert_eq!(store.load_config().unwrap(), current);
     }
 }

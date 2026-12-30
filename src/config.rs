@@ -93,6 +93,8 @@ pub struct Config {
     pub notes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, Secret>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, Profile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +104,15 @@ pub struct Secret {
     pub note: Option<String>,
     pub expires: Option<String>,
     pub rotate_on: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
 }
 
 pub(crate) fn lookup<'a, T>(map: &'a BTreeMap<String, T>, key: &str) -> Option<&'a str> {
@@ -138,6 +149,7 @@ impl Default for Config {
             sensitive: BTreeMap::new(),
             notes: BTreeMap::new(),
             secrets: BTreeMap::new(),
+            profiles: BTreeMap::new(),
         }
     }
 }
@@ -203,7 +215,18 @@ impl Config {
                 ));
             }
         }
+        for (name, profile) in &self.profiles {
+            crate::profile::validate(name, profile, self)?;
+        }
         if cfg!(windows) {
+            let mut profiles = BTreeSet::new();
+            if self
+                .profiles
+                .keys()
+                .any(|name| !profiles.insert(normalized(name)))
+            {
+                return Err(Error::Message("duplicate profile name on Windows".into()));
+            }
             let mut names = BTreeSet::new();
             for key in self.variables.keys().chain(self.secrets.keys()) {
                 if !names.insert(key.to_lowercase()) {

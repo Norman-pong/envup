@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::app::{execute, tests::FakePlatform};
 use crate::cli::Command;
-use crate::config::Paths;
+use crate::config::{Paths, Profile};
 
 #[derive(Default)]
 struct Vault {
@@ -196,12 +196,19 @@ fn interrupted_rotation_and_unset_never_delete_the_current_binding() {
     assert_eq!(vault.values.borrow().len(), 2);
     vault.fail.set("");
     tx.cleanup().unwrap();
-    let config = store.load_config().unwrap();
+    let mut config = store.load_config().unwrap();
     assert_eq!(
         resolve(&config, "A", &vault).unwrap().as_str(),
         "fixture-new"
     );
     assert_eq!(vault.values.borrow().len(), 1);
+    let mut profile = Profile::default();
+    profile.secrets.insert("TARGET".into(), "A".into());
+    config.profiles.insert("dev".into(), profile);
+    store.save_config(&config).unwrap();
+    assert_eq!(tx.unset("A").unwrap_err().code(), "secret_in_use");
+    config.profiles.clear();
+    store.save_config(&config).unwrap();
     vault.fail.set("remove");
     assert!(tx.unset("A").is_err());
     assert!(tx.unset("A").is_err());
