@@ -747,6 +747,370 @@ mod tests {
     }
 
     #[test]
+    fn run_manages_profile_lifecycle_without_values_in_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory);
+
+        let created = run(
+            &store,
+            ProfileCommand::Create {
+                name: "dev".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(created.message.contains("dev"));
+        let error = run(
+            &store,
+            ProfileCommand::Create {
+                name: "dev".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "profile_exists");
+
+        let set = run(
+            &store,
+            ProfileCommand::Set {
+                name: "dev".to_owned(),
+                key: "APP_MODE".to_owned(),
+                value: Some("fixture-dev-value".to_owned()),
+                stdin: false,
+            },
+        )
+        .unwrap();
+        assert!(set.message.contains("APP_MODE"));
+        assert!(!set.message.contains("fixture-dev-value"));
+
+        let config = store.load_config().unwrap();
+        assert_eq!(
+            config.profiles["dev"].variables["APP_MODE"],
+            "fixture-dev-value"
+        );
+
+        let show = run(
+            &store,
+            ProfileCommand::Show {
+                name: "dev".to_owned(),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(show.message.contains("APP_MODE"));
+        assert!(!show.message.contains("fixture-dev-value"));
+
+        let show_json = run(
+            &store,
+            ProfileCommand::Show {
+                name: "dev".to_owned(),
+                json: true,
+            },
+        )
+        .unwrap();
+        let output: serde_json::Value = serde_json::from_str(&show_json.message).unwrap();
+        assert_eq!(output["schema"], 1);
+        assert_eq!(output["profile"], "dev");
+        assert_eq!(output["variables"][0], "APP_MODE");
+        assert!(output["secrets"].as_array().unwrap().is_empty());
+        assert!(!show_json.message.contains("fixture-dev-value"));
+
+        let listed = run(&store, ProfileCommand::List { json: false }).unwrap();
+        assert!(listed.message.contains("dev"));
+        assert!(!listed.message.contains("fixture-dev-value"));
+
+        let listed_json = run(&store, ProfileCommand::List { json: true }).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&listed_json.message).unwrap();
+        assert_eq!(output["schema"], 1);
+        assert_eq!(output["profiles"][0], "dev");
+        assert!(!listed_json.message.contains("fixture-dev-value"));
+
+        let error = run(
+            &store,
+            ProfileCommand::Bind {
+                name: "dev".to_owned(),
+                target: "TOKEN".to_owned(),
+                source: "MISSING".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "secret_not_found");
+
+        let mut config = store.load_config().unwrap();
+        config
+            .secrets
+            .insert("API_TOKEN".to_owned(), secret("op://vault/item/field"));
+        store.save_config(&config).unwrap();
+
+        let bound = run(
+            &store,
+            ProfileCommand::Bind {
+                name: "dev".to_owned(),
+                target: "TOKEN".to_owned(),
+                source: "API_TOKEN".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(bound.message.contains("TOKEN"));
+
+        let show_json = run(
+            &store,
+            ProfileCommand::Show {
+                name: "dev".to_owned(),
+                json: true,
+            },
+        )
+        .unwrap();
+        let output: serde_json::Value = serde_json::from_str(&show_json.message).unwrap();
+        assert_eq!(output["secrets"][0]["target"], "TOKEN");
+        assert_eq!(output["secrets"][0]["source"], "API_TOKEN");
+        assert!(!show_json.message.contains("op://vault"));
+
+        let error = run(
+            &store,
+            ProfileCommand::Set {
+                name: "dev".to_owned(),
+                key: "TOKEN".to_owned(),
+                value: Some("plain".to_owned()),
+                stdin: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "secret_conflict");
+
+        let error = run(
+            &store,
+            ProfileCommand::Bind {
+                name: "dev".to_owned(),
+                target: "APP_MODE".to_owned(),
+                source: "API_TOKEN".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "secret_conflict");
+        assert!(
+            !store.load_config().unwrap().profiles["dev"]
+                .secrets
+                .contains_key("APP_MODE")
+        );
+
+        let mut config = store.load_config().unwrap();
+        config
+            .variables
+            .insert("GLOBAL_VALUE".to_owned(), "plain".to_owned());
+        store.save_config(&config).unwrap();
+        let error = run(
+            &store,
+            ProfileCommand::Bind {
+                name: "dev".to_owned(),
+                target: "GLOBAL_VALUE".to_owned(),
+                source: "API_TOKEN".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "secret_conflict");
+
+        let unset = run(
+            &store,
+            ProfileCommand::Unset {
+                name: "dev".to_owned(),
+                key: "APP_MODE".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(unset.message.contains("APP_MODE"));
+        let config = store.load_config().unwrap();
+        assert!(!config.profiles["dev"].variables.contains_key("APP_MODE"));
+        assert_eq!(config.profiles["dev"].secrets["TOKEN"], "API_TOKEN");
+
+        run(
+            &store,
+            ProfileCommand::Unset {
+                name: "dev".to_owned(),
+                key: "TOKEN".to_owned(),
+            },
+        )
+        .unwrap();
+        let config = store.load_config().unwrap();
+        assert!(config.profiles["dev"].secrets.is_empty());
+
+        let error = run(
+            &store,
+            ProfileCommand::Unset {
+                name: "dev".to_owned(),
+                key: "TOKEN".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "key_not_found");
+
+        let deleted = run(
+            &store,
+            ProfileCommand::Delete {
+                name: "dev".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(deleted.message.contains("dev"));
+        assert!(!store.load_config().unwrap().profiles.contains_key("dev"));
+        let error = run(
+            &store,
+            ProfileCommand::Delete {
+                name: "dev".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "profile_not_found");
+
+        let error = run(
+            &store,
+            ProfileCommand::Show {
+                name: "dev".to_owned(),
+                json: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "profile_not_found");
+    }
+
+    #[test]
+    fn read_only_profile_commands_do_not_create_the_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("absent");
+        let store = Store::new(Paths::from_root(&root));
+
+        let listed = run(&store, ProfileCommand::List { json: true }).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&listed.message).unwrap();
+        assert!(output["profiles"].as_array().unwrap().is_empty());
+        assert!(!root.exists());
+
+        let error = run(
+            &store,
+            ProfileCommand::Show {
+                name: "dev".to_owned(),
+                json: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "profile_not_found");
+        assert!(!root.exists());
+
+        let error = diff(&store, "dev", "prod", false).unwrap_err();
+        assert_eq!(error.code(), "profile_not_found");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn invalid_profile_names_are_rejected_without_echoing_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("absent");
+        let store = Store::new(Paths::from_root(&root));
+        let config = Config::default();
+
+        for name in ["bad name", "bad\nname", "\u{1b}[31mbad", "bad\0name"] {
+            let error = validate(name, &Profile::default(), &config).unwrap_err();
+            assert_eq!(error.to_string(), "invalid profile name");
+            for command in [
+                ProfileCommand::Create {
+                    name: name.to_owned(),
+                },
+                ProfileCommand::Show {
+                    name: name.to_owned(),
+                    json: true,
+                },
+                ProfileCommand::Set {
+                    name: name.to_owned(),
+                    key: "KEY".to_owned(),
+                    value: Some("value".to_owned()),
+                    stdin: false,
+                },
+                ProfileCommand::Bind {
+                    name: name.to_owned(),
+                    target: "TOKEN".to_owned(),
+                    source: "API_TOKEN".to_owned(),
+                },
+                ProfileCommand::Unset {
+                    name: name.to_owned(),
+                    key: "KEY".to_owned(),
+                },
+                ProfileCommand::Delete {
+                    name: name.to_owned(),
+                },
+            ] {
+                let error = run(&store, command).unwrap_err();
+                assert_eq!(error.to_string(), "invalid profile name");
+            }
+            let error = diff(&store, name, "prod", true).unwrap_err();
+            assert_eq!(error.to_string(), "invalid profile name");
+        }
+        assert!(!root.exists());
+
+        let mut config = Config::default();
+        config.profiles.insert("dev".to_owned(), Profile::default());
+        store.save_config(&config).unwrap();
+        for name in ["bad name", "bad\nname"] {
+            let error = diff(&store, "dev", name, true).unwrap_err();
+            assert_eq!(error.to_string(), "invalid profile name");
+            let error = show(&store, name, false).unwrap_err();
+            assert_eq!(error.to_string(), "invalid profile name");
+        }
+    }
+
+    #[test]
+    fn invalid_set_input_is_rejected_before_locking() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("absent");
+        let store = Store::new(Paths::from_root(&root));
+
+        let error = run(
+            &store,
+            ProfileCommand::Create {
+                name: "bad name".to_owned(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid profile name"));
+        assert!(!root.exists());
+
+        let error = run(
+            &store,
+            ProfileCommand::Set {
+                name: "dev".to_owned(),
+                key: "KEY".to_owned(),
+                value: Some("value".to_owned()),
+                stdin: true,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be used together"));
+        assert!(!root.exists());
+
+        let error = run(
+            &store,
+            ProfileCommand::Set {
+                name: "dev".to_owned(),
+                key: "KEY".to_owned(),
+                value: None,
+                stdin: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("requires VALUE or --stdin"));
+        assert!(!root.exists());
+
+        let error = run(
+            &store,
+            ProfileCommand::Set {
+                name: "dev".to_owned(),
+                key: "KEY".to_owned(),
+                value: Some("bad\0value".to_owned()),
+                stdin: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("NUL"));
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn diff_reports_only_names_and_statuses_without_plaintext_or_notes() {
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory);
