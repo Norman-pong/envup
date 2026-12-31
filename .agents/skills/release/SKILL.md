@@ -131,6 +131,7 @@ python3 "$release_tool" record-artifact --state "$state" --platform macos --path
 - `actual_entry_points` 通过真实 shell、用户会话和新进程核对变化。`recovery` 验证漂移或中断后的恢复与重复同步。
 - `scoped_delivery` 验证共享环境、两个项目及最小注入。`audited_grants` 核对授权、拒绝、撤权、结果及日志脱敏。
 - `portable_migration` 与 `encrypted_migration` 使用其他平台导出的普通文件和加密备份，核实预览、冲突、引用、系统凭据回读和重新授权。
+- `session_sharing` 在隔离环境用虚构键做逐键确认和拒绝、原生库轮换、新进程继承、撤回、删除、重复恢复及回查。对照未共享值不进入会话，确认无原文进入配置、派生文件和审计。macOS 核实 launchd 恢复，Linux 核实用户服务且 environment.d 中没有共享值，Windows 另验明文注册表二次确认、取消和清除。跨设备恢复不得自动共享。
 - macOS 另需 `launch_agent_restore`，重载原始 plist，核实正确配置来源及登录恢复。至少一个平台需 `isolated_clipboard`，在独立剪贴板上交互确认、回读虚构值并清空。不能触碰用户剪贴板。
 
 Windows 还必须包含 `"process_adapter":"temporary_cmd_forwarder"`。逐一将 `platform` 设为 `windows`、`linux`、`macos` 登记，脚本会核对版本、源码、artifact、回归、清理和缺口：

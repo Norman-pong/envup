@@ -148,7 +148,7 @@ envup exec --prompt ONE_TIME_TOKEN -- program
 
 `secret set` hides terminal input. `envup secret set API_TOKEN --generate` stores a random 24-character value without printing it. This also works for a login with `--username`. `--confirm` asks twice. For a protected pipe use `secret set API_TOKEN --stdin` alone; it removes one final LF or CRLF. Never put the value in an argument, a note, a reference, or shell history. Private values must be nonempty UTF-8 without NUL.
 
-`secret set` keeps the value out of your shell and `envup list`. `get --reveal` only works for ordinary variables. Use `exec --secret API_TOKEN` to give a trusted program the `API_TOKEN` environment variable, or `--secret TOKEN=API_TOKEN` if it expects `TOKEN`.
+New credentials stay private by default. Rotating an explicitly shared credential also updates the session. `get --reveal` only works for ordinary variables. Use `exec --secret API_TOKEN` to give a trusted program the `API_TOKEN` environment variable, or `--secret TOKEN=API_TOKEN` if it expects `TOKEN`.
 
 Read `STATUS` and `REMINDER` separately:
 
@@ -172,6 +172,29 @@ Linking does not verify access. Keep a trusted, authenticated `op` or `bw` execu
 For an existing ordinary key, review `envup secret migrate API_TOKEN --dry-run`, then run `envup secret migrate API_TOKEN` in an integrated shell. It verifies storage before removing the ordinary value, note and display policy and clearing the managed session. Run `envup sync` in the integrated shell if session cleanup is pending. Rotate the original credential: history, backups and running processes can retain the old value. If credential deletion was interrupted, restore store access, run `envup secret cleanup` and check `envup secret list --json` for `cleanup_pending: false`. Uninstall preserves live bindings and requires pending credential cleanup to finish first.
 
 For human access, `envup secret get API_TOKEN` and `envup secret copy API_TOKEN` require an interactive terminal and retyping the name. This confirms intent without authenticating identity. For logins, add `--username` to select the username. Screen capture and clipboard history can retain data. Clear them yourself. Display rejects control characters. Use `secret set KEY --manual` for a credential that must never go through `exec`. Manual credentials are included in explicit encrypted backups.
+
+### Optional sharing with an entire user session
+
+Use this only when several trusted programs must start normally and read the same variable. For one command prefer `exec --secret`. Project grants cannot restrict what other programs read from the user session. Agents, child processes, debugging tools, shell tracing and environment dumps can expose a shared value. Never share a credential that needs isolation.
+
+```sh
+envup secret share API_TOKEN --dry-run
+envup secret share API_TOKEN
+envup status API_TOKEN
+envup secret status API_TOKEN
+```
+
+In an integrated terminal, confirm by retyping **the key name**. Only unrestricted, non-expiring native values qualify. Logins, manual credentials, external references and environment-limited credentials stay private. The system credential store remains the source. Session sharing carries platform-specific risks.
+
+| Platform | Exposure and recovery |
+| --- | --- |
+| macOS | The value appears briefly in `launchctl setenv` arguments and is readable from the user session. The LaunchAgent restores it at login. |
+| Linux | The systemd user manager exposes shared values to environment queries. The user service restores them at manager startup. Shared values stay out of `environment.d` and the service file. |
+| Windows | A second confirmation requires typing `REGISTRY`. This creates a **persistent plaintext copy** in `HKCU\Environment`, including across sign-outs. A broadcast cannot force applications to refresh. |
+
+The integrated shell, sync and login restore may read expressly shared credentials. Unlock the system store and run `envup sync` if recovery fails. `present` in status means observed, without comparing against the credential store. Sync verifies the session by reading it back. Ordinary `envup exec` still removes inherited credential names unless selected. An application launched directly may inherit the shared values.
+
+Rotate with `envup secret set API_TOKEN --confirm`. Withdraw sharing with `envup secret unshare API_TOKEN` to retain the credential, or delete it with `envup secret unset API_TOKEN`. Restart existing consumers, including background services. Closing a client window may leave its server running. Revoke old tokens at the provider if necessary. Sharing permissions stay local. Unshare before replacing a shared entry from a backup.
 
 ### Shared environments and projects
 
@@ -228,7 +251,7 @@ envup audit --issues --json
 ### Global synchronization and diagnostics
 
 - `check EDITOR --secret API_TOKEN --env dev --json` checks configured names and credential metadata. Exit 3 means a requirement is missing, expired or unconfirmed. External access remains `unknown` when the CLI is present; the check does not run it.
-- `audit --issues --json --fail-on-issues` reports possible plaintext credentials, expiration and rotation reminders, and pending cleanup. With this flag findings return 3. Heuristics can miss secrets.
+- `audit --issues --json --fail-on-issues` reports active session shares, possible plaintext credentials, expiration and rotation reminders, and pending cleanup. With this flag findings return 3. Heuristics can miss secrets.
 - `sync --dry-run --json` lists the names to set or remove and the planned integration work. It makes no changes and cannot confirm that a platform operation will succeed.
 - `setup` installs shell integration and performs the initial platform synchronization; `--dry-run` only previews the changes.
 - `set` writes the desired value and applies it to the current platform session. `--note TEXT` attaches a user note without changing value masking. Updating a value without `--note` preserves its note. `set KEY --note TEXT` changes only the note of an existing managed key, and `--note=` clears it, including through Windows PowerShell 5.1 argument passing. Notes contain no control characters.

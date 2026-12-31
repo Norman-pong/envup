@@ -228,6 +228,9 @@ class ReleaseStateTests(unittest.TestCase):
                 "actual_entry_points", "scoped_delivery", "audited_grants",
                 "portable_migration", "encrypted_migration", "recovery",
             ])
+            with self.assertRaisesRegex(release.FlowError, "session_sharing"):
+                release.validate_platform_result(state, platform, result)
+            result["coverage"].append("session_sharing")
             if platform == "macos":
                 with self.assertRaisesRegex(release.FlowError, "launch_agent_restore"):
                     release.validate_platform_result(state, platform, result)

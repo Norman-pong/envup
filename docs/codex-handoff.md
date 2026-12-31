@@ -54,6 +54,12 @@ envup exec --env dev --project A --agent alice --use API_KEY --dry-run --json --
 3. 在 B 单独授予新权限并切换。如果调用失败，先由 B 确认实际账号状态。确认仍是旧密码后，可以用 `envup env unset dev/B ACCOUNT` 移除局部覆盖并继续继承旧记录。结果不明时先查项目，勿盲目重试改密。
 4. 两边登录都通过后，把共享 `dev` 的 `ACCOUNT` 映射切换到新记录，再移除两边的局部覆盖。确认没有其他使用者后撤销旧授权、移除旧记录。需要注销已有会话时在项目完成。
 
+## 多个程序需要使用相同凭据
+
+默认选择 `exec --secret`。仅当用户明确接受同会话其他软件也能读取时，预览 `envup secret share API_TOKEN --dry-run`，在集成终端运行 `envup secret share API_TOKEN` 并按提示输入键名。系统库保管原件。共享期间 macOS 命令参数短暂可见，Linux 用户管理器可查询，Windows 在额外确认后写入持久明文注册表。检查 `envup status API_TOKEN` 和新启动的实际消费者。长驻后台进程需要独立重启，重新打开客户端可能复用旧服务。
+
+`envup secret unshare API_TOKEN` 保留凭据并清除会话，已有进程仍可能持有旧值。轮换会更新共享值。清理失败先检查 `envup status API_TOKEN --json`，用 `sync` 重试。共享许可不迁移，已共享的目标凭据要先撤回共享才能替换。
+
 ## 离线迁移与恢复
 
 ```sh

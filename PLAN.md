@@ -49,6 +49,7 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 | 全局普通变量 | `config.toml` 中的 `variables` | 当前集成 shell 与平台用户会话，支持 `sync` 重试 |
 | 共享环境和项目 | `environments` 中的 `ENV` 与 `ENV/PROJECT` | 只传给本次子进程，项目覆盖同类环境定义 |
 | 凭据和映射 | 配置保存别名、引用、限制和绑定，原文由系统凭据库或外部提供方保存 | 每次显式请求，登录记录可交付配对字段 |
+| 本机会话共享 | `shares` 记录用户逐键确认的别名与目标平台 | 集成 Shell 和平台会话，其他同用户程序可读取，无项目隔离。默认关闭，导出不携带 |
 | 本机授权 | `grants` 中的资源、环境、项目和 Agent 完整组合 | 只控制声明了 Agent 的新请求，迁移后重新授予 |
 | 恢复与追溯 | `state.toml` 和 `audit.jsonl` | 记录待清理对象及本机操作，不随配置迁移 |
 
@@ -72,6 +73,7 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 | `envup status [KEY] [--json]` | 零写入查询配置、当前进程、平台会话、集成和恢复状态；不输出值或备注，不创建目录或锁文件；指定键时 `issues` 只覆盖该键及全局集成/恢复状态 |
 | `envup set/get/unset/list … --env ENV [--project P]` | 只操作选定的普通变量。读取含继承值，删除只移除本层定义，备注仅支持全局 |
 | `envup secret set KEY [--username NAME] [--env ENV] [--manual]` | 隐藏输入，`--confirm` 二次核对，`--stdin` 读受保护管道，`--generate` 直接保存随机 24 字符值。三选一。用户名参数对命令行可见，密码不能作为参数 |
+| `envup secret share KEY [--dry-run]` / `envup secret unshare KEY [--dry-run]` | 仅无环境及到期限制的本机非手动单值凭据可共享。交互重输键名，Windows 另确认持久明文。撤销保留凭据，轮换更新会话，删除同步清除 |
 | `envup secret get/copy KEY [--username]` | 私有交互终端重输名称确认意图。默认选择密码，剪贴板须自行清除 |
 | `envup grant/revoke KEY --env ENV --project P --agent NAME` / `envup grants` | 授予、撤销或查看本地授权。手动凭据禁止授权和进程注入 |
 | `envup secret link KEY REFERENCE` | 登记只读外部引用，不在登记时取值 |
@@ -209,7 +211,7 @@ EDITOR = "默认编辑器"
 
 `sync` 必须可重复执行，重复执行不得重复安装 LaunchAgent、扩大文件、追加重复配置或改变已一致变量的值。
 
-私密写入先登记清理 ID，再写系统凭据库并回读核对，最后切换绑定并删除旧条目。失败时保留可恢复记录，使用 `secret cleanup` 重试。迁移在确认新凭据后移除原明文、备注和显示策略，清理平台与集成 Shell。直接执行时保留待清键，登录恢复不能提前消费交互式 Shell 的清理任务。`sync` 和登录恢复均不取凭据。已运行进程、历史和备份可能仍有原值，应轮换。
+私密写入先登记清理 ID，再写系统凭据库并回读核对，最后切换绑定并删除旧条目。失败时保留可恢复记录，使用 `secret cleanup` 重试。迁移在确认新凭据后移除原明文、备注和显示策略，清理平台与集成 Shell。直接执行时保留待清键，登录恢复不能提前消费交互式 Shell 的清理任务。`sync` 和登录恢复只取本机明确共享的值。当前 Shell 启动时也只读取共享凭据。`status` 的 `present` 只说明有值，实际同步另做回读核验。已运行进程、历史和备份可能仍有原值，应轮换。
 
 ## 5. Shell 集成
 
@@ -267,7 +269,7 @@ envup init powershell
 
 - 即时读取：`systemctl --user show-environment`。
 - 即时设置与删除：`systemctl --user set-environment`、`systemctl --user unset-environment`。
-- 登录恢复：生成单一 `environment.d` 文件。
+- 普通值由 `environment.d` 恢复。存在共享时另安装 `systemd/user/envup-session.service`，用户管理器启动时调用 `__restore`。服务文件只含路径和命令。若凭据库尚未解锁，解锁后运行 `sync`。
 - 无可用 systemd 用户管理器时明确报告该目标不可用，不静默退回只写 shell 配置。
 - 兼容性与换行、转义行为以目标发行版的真实 systemd 版本验证。
 
@@ -288,7 +290,7 @@ envup init powershell
 - `list` 表头下方显示分隔线，各列按终端显示宽度对齐，非敏感值也限制显示宽度，控制字符安全转义。
 - 不记录 shell 载荷中的真实敏感值，不把真实用户配置用于测试快照。
 - 私密值使用 `secret set` 或一次性 `exec --prompt`，不可用时禁止回落为普通明文。系统库为 macOS Keychain、Linux Secret Service、Windows Credential Manager。外部引用只调用固定参数的 `op` 或 `bw`，限制时间和输出量。
-- `--expires YYYY-MM-DD` 从该 UTC 日期起阻止使用，提前七天提醒；`--rotate-after DAYS` 只提醒。`get --reveal`、普通导出、会话恢复、补全与无值检查不解析私密值。
+- `--expires YYYY-MM-DD` 从该 UTC 日期起阻止使用，提前七天提醒；`--rotate-after DAYS` 只提醒。`get --reveal`、普通导出、补全与无值检查不解析私密值。分享允许同用户程序获得原文，macOS 的 `launchctl setenv` 参数短暂可见，Windows `HKCU\Environment` 持久化明文。
 
 `audit.jsonl` 按请求标识关联开始与结果。覆盖全局与局部增删查、权限和凭据变更、人工取用、实际导入导出、同步与进程执行。日志区分声明身份与授权对象。省略值、命令行参数、凭据路径和口令。实际操作前写入失败会阻止操作，结果写入失败会警告，此时需回查。记录 shell 更新载荷已生成不等于父进程已应用。日志不防本机篡改，无法覆盖外部直读和交付后的使用。
 
@@ -352,7 +354,7 @@ tests/
 
 显式 `secret export` 用 age 口令加密原生凭据、成对登录字段、策略、外部引用和作用域映射。外部提供方原文不读取。使用独立的至少 12 字符口令，默认隐藏输入，受保护管道用 `--passphrase-stdin`。归档上限 32 MiB。排除系统库标识、本机授权、活动日志和运行状态。
 
-`secret import --dry-run` 解密后显示资源名、映射、冲突和授权影响，不接触系统凭据库。`--replace` 替换同名资源并清空相关授权，已有不同映射仍须手动处理。锁内重新校验，登记清理对象，逐项写入新 ID 并回读，单次切换配置后删除旧项。中断时 `secret cleanup` 对照当前引用清理。普通与私密两次导入分别提交，目的端复核后重新授权。
+`secret import --dry-run` 解密后显示资源名、映射、冲突和授权影响，不接触系统凭据库。`--replace` 要求先撤回本机共享，再替换同名资源并清空相关授权，已有不同映射仍须手动处理。锁内重新校验，登记清理对象，逐项写入新 ID 并回读，单次切换配置后删除旧项。中断时 `secret cleanup` 对照当前引用清理。普通与私密两次导入分别提交，目的端复核后重新授权。
 
 ## 10. 实施阶段与验收
 

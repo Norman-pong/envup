@@ -28,7 +28,7 @@ PLATFORMS = ("windows", "linux", "macos")
 CREDENTIAL_COVERAGE = {"native_credentials", "secret_exec", "credential_cleanup"}
 STABLE_COVERAGE = {
     "actual_entry_points", "scoped_delivery", "audited_grants",
-    "portable_migration", "encrypted_migration", "recovery",
+    "portable_migration", "encrypted_migration", "recovery", "session_sharing",
 }
 CI_ARTIFACTS = {
     "windows": ("envup-windows-x86_64", "envup.exe"),
