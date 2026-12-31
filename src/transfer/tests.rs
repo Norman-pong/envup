@@ -11,6 +11,7 @@ struct Vault {
     reads: Cell<usize>,
     corrupt: Cell<usize>,
     block_delete: Cell<bool>,
+    on_read: Cell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Backend for Vault {
@@ -21,6 +22,9 @@ impl Backend for Vault {
     }
     fn get(&self, id: &str) -> Result<Zeroizing<String>> {
         self.reads.set(self.reads.get() + 1);
+        if let Some(callback) = self.on_read.take() {
+            callback();
+        }
         if self.corrupt.get() == self.writes.get() && self.corrupt.get() > 0 {
             return Ok(Zeroizing::new("fiction-corrupt".into()));
         }
@@ -297,6 +301,12 @@ fiction-line-2' && test -z "$TOKEN$TEST_ACCOUNT""#;
     crate::scope::change(&store, cfg.grants.first().unwrap().clone(), true).unwrap();
     assert_eq!(run().unwrap().exit_code, Some(0));
     assert_eq!(vault.reads.get(), reads + 1);
+    let concurrent = Store::new(Paths::from_root(tmp.path()));
+    vault.on_read.set(Some(Box::new(move || {
+        crate::scope::change(&concurrent, cfg.grants.first().unwrap().clone(), false).unwrap();
+    })));
+    assert_eq!(run().unwrap_err().code(), "access_denied");
+    assert_eq!(vault.reads.get(), reads + 2);
     let history = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap();
     assert!(history.contains("TEST_ACCOUNT") && !history.contains("fiction"));
 }

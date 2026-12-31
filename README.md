@@ -223,7 +223,7 @@ envup audit --agent alice --resource A_TOKEN --action exec --json
 envup audit --issues --json
 ```
 
-`audit.jsonl` records local CLI requests and outcomes for ordinary set/get/unset/list, changes to definitions and grants, credential operations, actual imports/exports, synchronization and child execution. It omits values, command arguments, reference paths and passphrases. A grant's target and the caller's declared label are separate fields. A start without a result leaves the outcome unknown. An emitted shell update does not prove the parent applied it. The log is editable locally and cannot observe outside reads or subsequent use. Previews and value-free diagnostics such as `status` and `secret list` do not append events.
+`audit.jsonl` records local CLI requests and outcomes for ordinary set/get/unset/list, changes to definitions and grants, credential operations, actual imports/exports, synchronization and child execution. It omits values, command arguments, reference paths and passphrases. A grant's target and the caller's declared label are separate fields. A start without a result leaves the outcome unknown. Interrupted writes are preserved. Queries warn about unreadable records, report their count in `damaged_records` and return the remaining history. An emitted shell update does not prove the parent applied it. The log is editable locally and cannot observe outside reads or subsequent use. Previews and value-free diagnostics such as `status` and `secret list` do not append events.
 
 ### Global synchronization and diagnostics
 

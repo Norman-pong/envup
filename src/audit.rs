@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -256,6 +256,15 @@ fn append(store: &Store, event: &Event) -> Result<()> {
         .open(path)
         .map_err(|_| unavailable())?;
     file.lock().map_err(|_| unavailable())?;
+    if file.metadata().map_err(|_| unavailable())?.len() > 0 {
+        let mut end = [0];
+        file.seek(SeekFrom::End(-1))
+            .and_then(|_| file.read_exact(&mut end))
+            .map_err(|_| unavailable())?;
+        if end[0] != b'\n' {
+            file.write_all(b"\n").map_err(|_| unavailable())?;
+        }
+    }
     let mut bytes = serde_json::to_vec(event).map_err(|_| unavailable())?;
     bytes.push(b'\n');
     file.write_all(&bytes)
@@ -319,6 +328,7 @@ pub(crate) fn history(store: &Store, filters: &Filters, json: bool) -> Result<Ou
         })
         .transpose()?;
     let mut events = VecDeque::new();
+    let mut damaged_records = 0usize;
     let path = store.paths().root().join("audit.jsonl");
     if path.is_symlink() {
         return Err(unavailable());
@@ -326,9 +336,12 @@ pub(crate) fn history(store: &Store, filters: &Filters, json: bool) -> Result<Ou
     if path.try_exists().map_err(|_| unavailable())? {
         let file = File::open(path).map_err(|_| unavailable())?;
         file.lock_shared().map_err(|_| unavailable())?;
-        for line in BufReader::new(file).lines() {
-            let event: Event = serde_json::from_str(&line.map_err(|_| unavailable())?)
-                .map_err(|_| Error::coded("audit_invalid", "damaged audit log"))?;
+        for line in BufReader::new(file).split(b'\n') {
+            let Ok(event) = serde_json::from_slice::<Event>(&line.map_err(|_| unavailable())?)
+            else {
+                damaged_records += 1;
+                continue;
+            };
             let r = &event.request;
             if filters.agent.as_ref().is_some_and(|a| {
                 r.declared_agent.as_ref() != Some(a) && r.target_agent.as_ref() != Some(a)
@@ -347,10 +360,13 @@ pub(crate) fn history(store: &Store, filters: &Filters, json: bool) -> Result<Ou
             events.push_back(event);
         }
     }
+    if damaged_records != 0 {
+        eprintln!("warning: audit history incomplete, {damaged_records} damaged record(s) skipped");
+    }
     if json {
         return Ok(Outcome::plain(format!(
             "{}\n",
-            serde_json::json!({"schema":1,"events":events})
+            serde_json::json!({"schema":1,"events":events,"damaged_records":damaged_records})
         )));
     }
     let rows = events
@@ -390,6 +406,31 @@ mod tests {
     use crate::cli::Cli;
     use crate::config::Paths;
     use clap::Parser;
+
+    #[test]
+    fn interrupted_record_does_not_hide_later_actions_or_rewrite_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(tmp.path()));
+        let log = tmp.path().join("audit.jsonl");
+        let fragment = b"{\"partial\":\"fixture-\xe2";
+        std::fs::write(&log, fragment).unwrap();
+        record(&store, Some(login_restore()), || {
+            Ok(Outcome::plain(String::new()))
+        })
+        .unwrap();
+        let Command::Audit { filters, .. } =
+            Cli::try_parse_from(["envup", "audit"]).unwrap().command
+        else {
+            panic!()
+        };
+        let report = history(&store, &filters, true).unwrap().message;
+        assert!(!report.contains("fixture"));
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(json["damaged_records"], 1);
+        assert_eq!(json["events"][0]["result"], "started");
+        assert_eq!(json["events"][1]["result"], "ok");
+        assert!(std::fs::read(&log).unwrap().starts_with(fragment));
+    }
 
     #[test]
     fn local_commands_pair_requests_with_results_without_storing_values_or_notes() {
