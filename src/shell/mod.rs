@@ -317,7 +317,7 @@ function envup {
                 $envupArgument = $args[$envupIndex]
                 if (-not $envupLiteral -and $envupArgument -ceq '--') {
                     $envupLiteral = $true
-                } elseif (-not $envupLiteral -and $envupArgument -ceq '--note') {
+                } elseif (-not $envupLiteral -and $envupArgument -cin @('--note', '--env', '--project')) {
                     if ($envupIndex + 1 -ge $args.Count) {
                         $envupInvalid = $true
                         break
@@ -328,12 +328,12 @@ function envup {
                         break
                     }
                     if ($envupNote.Length -eq 0) {
-                        $envupSetArguments += '--note='
+                        $envupSetArguments += ($envupArgument + '=')
                     } else {
-                        $envupSetArguments += @('--note', $envupNote)
+                        $envupSetArguments += @($envupArgument, $envupNote)
                     }
                     $envupIndex++
-                } elseif (-not $envupLiteral -and $envupArgument -clike '--note=*') {
+                } elseif (-not $envupLiteral -and $envupArgument -cmatch '^--(note|env|project)=') {
                     $envupSetArguments += $envupArgument
                 } elseif ($null -eq $envupArgument) {
                     $envupInvalid = $true

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::CompletionCandidate;
 use clap_complete::env::EnvCompleter;
 
 use crate::app;
@@ -18,7 +19,7 @@ use crate::shell::{self, ShellKind, ShellSnapshot};
 #[command(
     name = "envup",
     version,
-    about = "Synchronize environment variables across shells and user sessions",
+    about = "Manage local environments and credentials for people and agents",
     arg_required_else_help = true,
     after_help = "Typical workflow:\n  envup setup\n  envup set EDITOR nvim\n  envup list\n  envup sync"
 )]
@@ -31,6 +32,8 @@ pub struct Cli {
 pub enum Command {
     #[command(about = "Set an environment variable")]
     Set {
+        #[command(flatten)]
+        scope: crate::scope::Scope,
         #[arg(help = "Variable name")]
         key: String,
         #[arg(
@@ -43,7 +46,7 @@ pub enum Command {
         #[arg(
             long,
             conflicts_with = "value",
-            help = "Read one value from standard input"
+            help = "Read plaintext until EOF; use `envup secret set` for passwords"
         )]
         stdin: bool,
         #[arg(
@@ -53,16 +56,23 @@ pub enum Command {
         )]
         note: Option<String>,
     },
-    #[command(about = "Remove an environment variable")]
+    #[command(about = "Remove a managed environment variable")]
     Unset {
-        #[arg(help = "Variable name")]
+        #[command(flatten)]
+        scope: crate::scope::Scope,
+        #[arg(
+            help = "Variable name",
+            add = clap_complete::ArgValueCandidates::new(variable_candidates)
+        )]
         key: String,
     },
     #[command(about = "Print one managed environment variable")]
     Get {
+        #[command(flatten)]
+        scope: crate::scope::Scope,
         #[arg(
             help = "Variable name",
-            add = clap_complete::ArgValueCandidates::new(get_key_candidates)
+            add = clap_complete::ArgValueCandidates::new(variable_candidates)
         )]
         key: String,
         #[arg(long, help = "Print a structured JSON result")]
@@ -78,7 +88,7 @@ pub enum Command {
         #[arg(
             value_name = "KEY",
             help = "Inspect one variable name",
-            add = clap_complete::ArgValueCandidates::new(get_key_candidates)
+            add = clap_complete::ArgValueCandidates::new(variable_candidates)
         )]
         key: Option<String>,
         #[arg(long, help = "Print a structured JSON result")]
@@ -89,25 +99,52 @@ pub enum Command {
         after_help = "Example: envup exec -- python script.py"
     )]
     Exec(crate::exec::ExecArgs),
-    #[command(about = "Manage private variables in the system credential store")]
+    #[command(
+        about = "Manage private variables for selected commands",
+        arg_required_else_help = true,
+        after_help = "Secrets stay out of your shell and `envup list`. `get --reveal` only reads ordinary variables.
+
+Save, check, then run a trusted program:
+  envup secret set API_TOKEN --confirm
+  envup secret status API_TOKEN
+  envup exec --secret API_TOKEN -- program
+
+Use a different variable name or pass the value on stdin:
+  envup exec --secret TOKEN=API_TOKEN -- program
+  envup exec --stdin-from API_TOKEN -- program"
+    )]
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
-    #[command(about = "Manage explicitly selected execution profiles")]
+    #[command(about = "Grant one declared agent use of a credential in one project")]
+    Grant(crate::scope::Grant),
+    #[command(about = "Revoke future credential use for one declared agent")]
+    Revoke(crate::scope::Grant),
+    #[command(about = "List local grants without credential values")]
+    Grants {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(
+        name = "env",
+        about = "Manage environments and projects (ENV or ENV/PROJECT)"
+    )]
     Profile {
         #[command(subcommand)]
         command: crate::profile::ProfileCommand,
     },
-    #[command(about = "Compare two profiles without showing values")]
+    #[command(about = "Compare two environments or projects without showing values")]
     Diff {
         left: String,
         right: String,
         #[arg(long)]
         json: bool,
     },
-    #[command(about = "Find potential plaintext credentials and rotation issues")]
+    #[command(about = "View local activity or check for plaintext and rotation issues")]
     Audit {
+        #[command(flatten)]
+        filters: crate::audit::Filters,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -119,6 +156,8 @@ pub enum Command {
     Template { name: String },
     #[command(about = "Show synchronization status")]
     List {
+        #[command(flatten)]
+        scope: crate::scope::Scope,
         #[arg(long, help = "Show only synchronization issues")]
         issues: bool,
         #[arg(long, help = "Print a structured JSON result")]
@@ -229,6 +268,7 @@ impl Command {
             | Self::List { json, .. }
             | Self::Sync { json, .. }
             | Self::Diff { json, .. }
+            | Self::Grants { json }
             | Self::Audit { json, .. } => *json,
             Self::Exec(args) => args.json,
             Self::Check(args) => args.json,
@@ -249,17 +289,25 @@ impl ImportCommand {
     }
 }
 
-fn get_key_candidates() -> Vec<clap_complete::CompletionCandidate> {
-    let Ok(store) = Store::discover() else {
-        return Vec::new();
-    };
-    let Ok(config) = store.load_config() else {
-        return Vec::new();
-    };
-    config
+fn completion_config() -> Config {
+    Store::discover()
+        .and_then(|store| store.load_config())
+        .unwrap_or_default()
+}
+
+pub(crate) fn variable_candidates() -> Vec<CompletionCandidate> {
+    completion_config()
         .variables
         .into_keys()
-        .map(clap_complete::CompletionCandidate::new)
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+pub(crate) fn secret_candidates() -> Vec<CompletionCandidate> {
+    completion_config()
+        .secrets
+        .into_keys()
+        .map(CompletionCandidate::new)
         .collect()
 }
 
@@ -334,10 +382,11 @@ pub fn main_entry() -> i32 {
 }
 
 fn run_normal(args: Vec<OsString>) -> i32 {
-    let private = matches!(
-        args.get(1).and_then(|s| s.to_str()),
-        Some("secret" | "exec" | "check" | "profile")
-    );
+    let private = match args.get(1).and_then(|s| s.to_str()) {
+        Some("secret") => args.len() > 2,
+        Some("exec" | "check" | "env" | "grant" | "revoke") => true,
+        _ => false,
+    };
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) if private && error.use_stderr() => {
@@ -362,7 +411,10 @@ fn run_normal(args: Vec<OsString>) -> i32 {
 fn run_command(cli: Cli, shell_assisted: bool) -> Result<app::Outcome> {
     let store = Store::discover()?;
     let platform = platform::native();
-    app::execute(cli.command, &store, platform.as_ref(), shell_assisted)
+    let event = crate::audit::request(&cli.command);
+    crate::audit::record(&store, event, || {
+        app::execute(cli.command, &store, platform.as_ref(), shell_assisted)
+    })
 }
 
 fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
@@ -450,7 +502,11 @@ fn startup_snapshot(config: &Config, state: &State, case_insensitive: bool) -> S
 fn run_restore() -> Result<()> {
     let store = Store::discover()?;
     let platform = platform::native();
-    app::restore(&store, platform.as_ref())
+    crate::audit::record(&store, Some(crate::audit::login_restore()), || {
+        app::restore(&store, platform.as_ref())?;
+        Ok(app::Outcome::plain(String::new()))
+    })
+    .map(|_| ())
 }
 
 fn report_clap_error(error: clap::Error) -> i32 {

@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::app::Outcome;
 use crate::config::{Store, lookup, managed_keys_for_platform, normalized};
 use crate::credential::Backend;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::platform::Platform;
 use crate::{redact, secret};
 
@@ -15,7 +15,7 @@ use crate::{redact, secret};
 pub struct CheckArgs {
     #[arg(
         value_delimiter = ',',
-        help = "Required ordinary keys or profile targets"
+        help = "Required ordinary keys or scoped targets"
     )]
     keys: Vec<String>,
     #[arg(
@@ -25,7 +25,7 @@ pub struct CheckArgs {
         help = "Check registered private names without reading values"
     )]
     secret: Vec<String>,
-    #[arg(long, help = "Include all credential bindings in this profile")]
+    #[arg(long = "env", help = "Check bindings in ENV or ENV/PROJECT")]
     profile: Option<String>,
     #[arg(long)]
     pub json: bool,
@@ -36,12 +36,9 @@ pub(crate) fn check(store: &Store, args: CheckArgs, backend: &dyn Backend) -> Re
     let profile = args
         .profile
         .as_deref()
-        .map(|name| {
-            lookup(&config.profiles, name)
-                .map(|n| &config.profiles[n])
-                .ok_or_else(|| Error::coded("profile_not_found", "profile not found"))
-        })
+        .map(|name| crate::scope::layer(&config, name))
         .transpose()?;
+    let profile = profile.as_ref();
     let mut checks = Vec::new();
     let mut seen = BTreeSet::new();
     let mut check_name = |name: &str, private: bool| -> Result<()> {
@@ -107,7 +104,7 @@ pub(crate) fn audit(store: &Store, json_output: bool, fail_on_issues: bool) -> R
     let mut issues = Vec::new();
     let mut text = String::new();
     let mut record = |profile: Option<&str>, key: Option<&str>, issue: &str| {
-        issues.push(json!({"profile": profile, "key": key, "issue": issue}));
+        issues.push(json!({"scope": profile, "key": key, "issue": issue}));
         text.push_str(&format!(
             "{}\t{}\t{issue}\n",
             profile.unwrap_or("global"),

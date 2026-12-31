@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 #[derive(Debug, clap::Args, Default)]
 pub struct ExecArgs {
     #[arg(
-        long = "env",
+        long = "set",
         value_name = "KEY=VALUE",
         help = "Set a plain environment variable for the child; may be repeated"
     )]
@@ -20,6 +20,7 @@ pub struct ExecArgs {
     #[arg(
         long = "secret",
         value_name = "[TARGET=]SOURCE",
+        add = clap_complete::ArgValueCandidates::new(crate::cli::secret_candidates),
         help = "Inject a registered secret as TARGET or SOURCE; may be repeated"
     )]
     pub secret: Vec<String>,
@@ -32,13 +33,14 @@ pub struct ExecArgs {
     #[arg(
         long = "stdin-from",
         value_name = "SOURCE",
+        add = clap_complete::ArgValueCandidates::new(crate::cli::secret_candidates),
         help = "Pipe a registered secret to the child standard input"
     )]
     pub stdin_from: Option<String>,
     #[arg(
         long = "only",
         value_name = "KEYS",
-        help = "Select global variables by name, before profile and explicit overrides"
+        help = "Select global variables by name, before scoped and explicit overrides"
     )]
     pub only: Option<String>,
     #[arg(long = "clean", help = "Start from an empty environment")]
@@ -46,16 +48,30 @@ pub struct ExecArgs {
     #[arg(
         long = "keep",
         value_name = "KEYS",
-        requires = "clean",
-        help = "Inherit only these comma-separated variables with --clean"
+        required = false,
+        help = "Inherit only these comma-separated variables with --clean or --env"
     )]
     pub keep: Option<String>,
     #[arg(
-        long = "profile",
+        long = "env",
         value_name = "NAME",
-        help = "Apply a named profile override"
+        help = "Select ordinary environment values, with a clean parent environment"
     )]
     pub profile: Option<String>,
+    #[arg(long, requires = "profile", help = "Select a project within --env")]
+    pub project: Option<String>,
+    #[arg(
+        long,
+        requires = "project",
+        help = "Declare an agent label and require matching grants"
+    )]
+    pub agent: Option<String>,
+    #[arg(
+        long = "use",
+        value_name = "NAME",
+        help = "Use one mapped credential or login from the selected scope"
+    )]
+    pub uses: Vec<String>,
     #[arg(
         long = "require",
         value_name = "KEYS",
@@ -89,6 +105,8 @@ struct ParsedArgs {
     clean: bool,
     keep: Option<Vec<String>>,
     profile: Option<String>,
+    agent: Option<String>,
+    uses: Vec<String>,
     require: Vec<String>,
     dry_run: bool,
     json: bool,
@@ -112,6 +130,7 @@ struct OrdinaryEntry {
 #[derive(Debug)]
 enum PrivateKind {
     ProfileSecret { credential: String },
+    LoginUser { credential: String },
     Secret { credential: String },
     Prompt,
 }
@@ -119,9 +138,9 @@ enum PrivateKind {
 impl PrivateKind {
     fn credential(&self) -> Option<&str> {
         match self {
-            Self::ProfileSecret { credential } | Self::Secret { credential } => {
-                Some(credential.as_str())
-            }
+            Self::LoginUser { credential }
+            | Self::ProfileSecret { credential }
+            | Self::Secret { credential } => Some(credential.as_str()),
             Self::Prompt => None,
         }
     }
@@ -138,6 +157,7 @@ struct Plan {
     command: Vec<OsString>,
     clean: bool,
     profile: Option<String>,
+    agent: Option<String>,
     ordinary: BTreeMap<String, OrdinaryEntry>,
     private: BTreeMap<String, PrivateEntry>,
     keep: BTreeMap<String, String>,
@@ -149,16 +169,28 @@ struct Plan {
 }
 
 pub(crate) fn run(store: &Store, args: ExecArgs, case_insensitive: bool) -> Result<Outcome> {
-    let parsed = parse_args(args)?;
+    run_with(store, args, case_insensitive, &crate::credential::Native)
+}
+
+pub(crate) fn run_with(
+    store: &Store,
+    args: ExecArgs,
+    case_insensitive: bool,
+    backend: &dyn crate::credential::Backend,
+) -> Result<Outcome> {
     let (config, state, lock) = store.read_snapshot()?;
     drop(lock);
-    let parent = selected_parent(&config, &parsed, case_insensitive);
-    let plan = build_plan(&config, &state, parent, &parsed, case_insensitive)?;
-    preflight_secrets(&config, &plan)?;
-    if parsed.dry_run {
-        return Ok(Outcome::plain(render_dry_run(&plan, parsed.json)));
-    }
-    execute_plan(&config, &plan)
+    let event = crate::audit::execution(&args, &config);
+    crate::audit::record(store, event, || {
+        let parsed = parse_args(args)?;
+        let parent = selected_parent(&parsed, case_insensitive);
+        let plan = build_plan(&config, &state, parent, &parsed, case_insensitive)?;
+        preflight_secrets(&config, &plan)?;
+        if parsed.dry_run {
+            return Ok(Outcome::plain(render_dry_run(&plan, parsed.json)));
+        }
+        execute_plan(store, &config, &plan, backend)
+    })
 }
 
 fn parse_args(args: ExecArgs) -> Result<ParsedArgs> {
@@ -171,11 +203,22 @@ fn parse_args(args: ExecArgs) -> Result<ParsedArgs> {
         clean,
         keep,
         profile,
+        project,
+        agent,
+        uses,
         require,
         dry_run,
         json,
         command,
     } = args;
+    let profile = profile
+        .as_deref()
+        .map(|env| crate::scope::path(env, project.as_deref()))
+        .transpose()?;
+    let clean = clean || profile.is_some();
+    for name in &uses {
+        crate::secret::validate_alias(name)?;
+    }
 
     let Some(program) = command.first() else {
         return Err(Error::coded(
@@ -204,10 +247,10 @@ fn parse_args(args: ExecArgs) -> Result<ParsedArgs> {
         let Some((key, value)) = item.split_once('=') else {
             return Err(Error::coded(
                 "invalid_arguments",
-                "--env requires KEY=VALUE",
+                "--set requires KEY=VALUE",
             ));
         };
-        validate_key(key).map_err(|_| Error::coded("invalid_key", "invalid --env target"))?;
+        validate_key(key).map_err(|_| Error::coded("invalid_key", "invalid --set target"))?;
         validate_value(value)?;
         env_pairs.push((key.to_owned(), value.to_owned()));
     }
@@ -252,6 +295,8 @@ fn parse_args(args: ExecArgs) -> Result<ParsedArgs> {
         clean,
         keep,
         profile,
+        agent,
+        uses,
         require,
         dry_run,
         json,
@@ -278,15 +323,12 @@ fn parse_key_list(flag: &str, value: Option<String>) -> Result<Option<Vec<String
     Ok(Some(keys))
 }
 
-fn selected_parent(
-    config: &Config,
-    args: &ParsedArgs,
-    case_insensitive: bool,
-) -> BTreeMap<String, OsString> {
-    let profile = args
-        .profile
-        .as_deref()
-        .and_then(|name| crate::config::lookup(&config.profiles, name));
+fn selected_parent(args: &ParsedArgs, case_insensitive: bool) -> BTreeMap<String, OsString> {
+    let expanded = args
+        .uses
+        .iter()
+        .flat_map(|key| [format!("{key}_USERNAME"), format!("{key}_PASSWORD")])
+        .collect::<Vec<_>>();
     let selected = args
         .keep
         .iter()
@@ -294,11 +336,8 @@ fn selected_parent(
         .chain(&args.require)
         .chain(&args.prompts)
         .chain(args.secrets.iter().map(|(key, _)| key))
-        .chain(
-            profile
-                .into_iter()
-                .flat_map(|name| config.profiles[name].secrets.keys()),
-        );
+        .chain(&args.uses)
+        .chain(&expanded);
     selected
         .filter_map(|key| {
             let value = std::env::var_os(key)?;
@@ -314,15 +353,12 @@ fn build_plan(
     parsed: &ParsedArgs,
     case_insensitive: bool,
 ) -> Result<Plan> {
-    let profile = parsed
+    let merged = parsed
         .profile
         .as_deref()
-        .map(|name| {
-            crate::config::lookup_for_platform(&config.profiles, name, case_insensitive)
-                .map(|key| &config.profiles[key])
-                .ok_or_else(|| profile_not_found(name))
-        })
+        .map(|name| crate::scope::layer(config, name))
         .transpose()?;
+    let profile = merged.as_ref();
     let only_ids = parsed.only.as_ref().map(|keys| {
         keys.iter()
             .map(|key| key_id(key, case_insensitive))
@@ -417,14 +453,26 @@ fn build_plan(
         }
         Ok(())
     };
-    if let Some(profile) = profile {
-        for (target, credential) in &profile.secrets {
+    for target in &parsed.uses {
+        let source = profile
+            .and_then(|p| crate::config::lookup(&p.secrets, target).map(|k| p.secrets[k].as_str()))
+            .unwrap_or(target);
+        let credential = crate::config::lookup(&config.secrets, source).ok_or_else(|| {
+            Error::coded("secret_not_found", "private variable is not registered")
+        })?;
+        let kind = PrivateKind::ProfileSecret {
+            credential: credential.to_owned(),
+        };
+        if config.secrets[credential].login {
             bind(
-                target,
-                PrivateKind::ProfileSecret {
-                    credential: credential.clone(),
+                &format!("{target}_USERNAME"),
+                PrivateKind::LoginUser {
+                    credential: credential.to_owned(),
                 },
             )?;
+            bind(&format!("{target}_PASSWORD"), kind)?;
+        } else {
+            bind(target, kind)?;
         }
     }
     for (target, credential) in &parsed.secrets {
@@ -535,6 +583,7 @@ fn build_plan(
         command: parsed.command.clone(),
         clean: parsed.clean,
         profile: parsed.profile.clone(),
+        agent: parsed.agent.clone(),
         ordinary,
         private,
         keep,
@@ -547,6 +596,18 @@ fn build_plan(
 }
 
 fn preflight_secrets(config: &Config, plan: &Plan) -> Result<()> {
+    let sources = plan
+        .private
+        .values()
+        .filter_map(|e| e.kind.credential().map(String::from))
+        .chain(plan.stdin_from.iter().cloned())
+        .collect();
+    crate::scope::authorize(
+        config,
+        plan.profile.as_deref(),
+        plan.agent.as_deref(),
+        &sources,
+    )?;
     for entry in plan.private.values() {
         if let Some(credential) = entry.kind.credential() {
             crate::secret::require(config, credential)?;
@@ -558,7 +619,12 @@ fn preflight_secrets(config: &Config, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn execute_plan(config: &Config, plan: &Plan) -> Result<Outcome> {
+fn execute_plan(
+    store: &Store,
+    config: &Config,
+    plan: &Plan,
+    backend: &dyn crate::credential::Backend,
+) -> Result<Outcome> {
     let mut command = Command::new(&plan.command[0]);
     command.args(&plan.command[1..]);
     if plan.clean {
@@ -589,34 +655,65 @@ fn execute_plan(config: &Config, plan: &Plan) -> Result<Outcome> {
         if let std::collections::btree_map::Entry::Vacant(slot) =
             values.entry(crate::config::normalized(source))
         {
-            slot.insert(crate::secret::resolve(
-                config,
-                source,
-                &crate::credential::Native,
-            )?);
+            slot.insert(crate::secret::resolve(config, source, backend)?);
         }
     }
     for entry in plan.private.values() {
         if let Some(source) = entry.kind.credential() {
             let value = &values[&crate::config::normalized(source)];
-            command.env(&entry.key, value.as_str());
+            let field = if crate::secret::require(config, source)?.login {
+                let (user, password) = crate::secret::split_login(value)?;
+                if matches!(entry.kind, PrivateKind::LoginUser { .. }) {
+                    user
+                } else {
+                    password
+                }
+            } else {
+                value.as_str()
+            };
+            command.env(&entry.key, field);
         } else {
             let value = crate::secret::prompt(&entry.key)?;
             command.env(&entry.key, value.as_str());
         }
     }
-    let stdin = plan.stdin_from.as_deref().map(|source| {
-        values
-            .remove(&crate::config::normalized(source))
-            .expect("resolved stdin source")
-    });
+    let stdin = plan
+        .stdin_from
+        .as_deref()
+        .map(|source| -> Result<_> {
+            let value = values
+                .remove(&crate::config::normalized(source))
+                .expect("resolved stdin source");
+            if crate::secret::require(config, source)?.login {
+                Ok(Zeroizing::new(
+                    crate::secret::split_login(&value)?.1.to_owned(),
+                ))
+            } else {
+                Ok(value)
+            }
+        })
+        .transpose()?;
     drop(values);
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     }
+    let guard = if !plan.private.is_empty() || plan.stdin_from.is_some() {
+        let (latest, _, guard) = store.read_snapshot()?;
+        preflight_secrets(&latest, plan)?;
+        if &latest != config {
+            return Err(Error::coded(
+                "binding_changed",
+                "configuration changed before launch; review and retry",
+            ));
+        }
+        guard
+    } else {
+        None
+    };
     let mut child = command.spawn().map_err(|error| {
         Error::coded("exec_failed", format!("cannot start exec command: {error}"))
     })?;
+    drop(guard);
     drop(command);
     let status = run_child(&mut child, stdin)?;
     Ok(Outcome::plain(String::new()).with_exit_code(exit_status_code(status)))
@@ -678,7 +775,7 @@ fn render_dry_run(plan: &Plan, json: bool) -> String {
     let mut output = String::from("Dry run: no changes made.\n");
     output.push_str(&format!("Program: {}\n", display_os(&plan.command[0])));
     if let Some(profile) = &plan.profile {
-        output.push_str(&format!("Profile: {profile}\n"));
+        output.push_str(&format!("Scope: {profile}\n"));
     }
     if plan.clean {
         output.push_str("Environment: clean\n");
@@ -701,15 +798,15 @@ fn render_dry_run(plan: &Plan, json: bool) -> String {
     for entry in plan.ordinary.values() {
         let origin = match entry.origin {
             Origin::Config => "config",
-            Origin::Profile => "profile",
-            Origin::EnvFlag => "--env",
+            Origin::Profile => "scope",
+            Origin::EnvFlag => "--set",
         };
         output.push_str(&format!("  set {} ({origin})\n", entry.key));
     }
     for entry in plan.private.values() {
         match &entry.kind {
-            PrivateKind::ProfileSecret { .. } => {
-                output.push_str(&format!("  secret {} (profile)\n", entry.key));
+            PrivateKind::LoginUser { .. } | PrivateKind::ProfileSecret { .. } => {
+                output.push_str(&format!("  secret {} (use)\n", entry.key));
             }
             PrivateKind::Secret { .. } => {
                 output.push_str(&format!("  secret {} (--secret)\n", entry.key));
@@ -750,8 +847,8 @@ fn render_json(plan: &Plan) -> String {
     for entry in plan.ordinary.values() {
         let source = match entry.origin {
             Origin::Config => "config",
-            Origin::Profile => "profile",
-            Origin::EnvFlag => "--env",
+            Origin::Profile => "scope",
+            Origin::EnvFlag => "--set",
         };
         environment.push(serde_json::json!({
             "action": "set",
@@ -761,11 +858,13 @@ fn render_json(plan: &Plan) -> String {
     }
     for entry in plan.private.values() {
         match &entry.kind {
-            PrivateKind::ProfileSecret { .. } => environment.push(serde_json::json!({
-                "action": "secret",
-                "key": entry.key,
-                "source": "profile",
-            })),
+            PrivateKind::LoginUser { .. } | PrivateKind::ProfileSecret { .. } => {
+                environment.push(serde_json::json!({
+                    "action": "secret",
+                    "key": entry.key,
+                    "source": "use",
+                }))
+            }
             PrivateKind::Secret { .. } => environment.push(serde_json::json!({
                 "action": "secret",
                 "key": entry.key,
@@ -783,7 +882,7 @@ fn render_json(plan: &Plan) -> String {
         "dry_run": true,
         "ok": true,
         "clean": plan.clean,
-        "profile": plan.profile,
+        "scope": plan.profile, "declared_agent":plan.agent,
         "program": display_os(&plan.command[0]),
         "environment": environment,
         "stdin_from": plan.stdin_from.is_some(),
@@ -814,10 +913,6 @@ fn key_id(key: &str, case_insensitive: bool) -> String {
 
 fn duplicate_target(key: &str) -> Error {
     Error::coded("duplicate_target", format!("duplicate exec target: {key}"))
-}
-
-fn profile_not_found(name: &str) -> Error {
-    Error::coded("profile_not_found", format!("profile {name} not found"))
 }
 
 #[cfg(test)]
@@ -857,6 +952,9 @@ mod tests {
     fn secret(source: &str) -> Secret {
         Secret {
             source: source.to_owned(),
+            login: false,
+            manual: false,
+            environment: None,
             note: None,
             expires: None,
             rotate_on: None,
@@ -1210,6 +1308,7 @@ mod tests {
 
         let mut raw = args(&["echo"]);
         raw.profile = Some("dev".to_owned());
+        raw.uses.push("API_TOKEN".to_owned());
         let plan = plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap();
         assert_eq!(plan.ordinary["EDITOR"].value.as_str(), "nvim");
         assert!(plan.private.contains_key("API_TOKEN"));
@@ -1224,6 +1323,7 @@ mod tests {
 
         let mut raw = args(&["echo"]);
         raw.profile = Some("dev".to_owned());
+        raw.uses.push("API_TOKEN".to_owned());
         raw.secret = vec!["API_TOKEN=OTHER".to_owned()];
         let error =
             plan_for(&config, &State::default(), parent(&[], false), raw, false).unwrap_err();
@@ -1323,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_secret_blocks_execution_without_creating_the_store() {
+    fn unregistered_secret_blocks_execution_and_records_denial() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("absent");
         let store = Store::new(crate::config::Paths::from_root(&root));
@@ -1331,7 +1431,12 @@ mod tests {
         raw.secret = vec!["UNREGISTERED".to_owned()];
         let error = run(&store, raw, false).unwrap_err();
         assert!(error.to_string().contains("not registered"));
-        assert!(!root.exists());
+        assert!(!root.join("config.toml").exists());
+        assert!(
+            std::fs::read_to_string(root.join("audit.jsonl"))
+                .unwrap()
+                .contains("secret_not_found")
+        );
     }
 
     #[cfg(unix)]

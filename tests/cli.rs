@@ -7,12 +7,13 @@ fn envup() -> Command {
     Command::cargo_bin("envup").unwrap()
 }
 
-fn complete_get(config_dir: &std::path::Path, current: &str) -> std::process::Output {
+fn complete(config_dir: &std::path::Path, words: &[&str]) -> std::process::Output {
     envup()
         .env("ENVUP_CONFIG_DIR", config_dir)
         .env("ENVUP_COMPLETE", "bash")
-        .env("_CLAP_COMPLETE_INDEX", "2")
-        .args(["--", "envup", "get", current])
+        .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
+        .args(["--", "envup"])
+        .args(words)
         .output()
         .unwrap()
 }
@@ -24,7 +25,7 @@ fn help_version_and_shell_init_are_available() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Synchronize environment variables",
+            "Manage local environments and credentials",
         ))
         .stdout(predicate::str::contains("\n  status"));
     envup()
@@ -191,11 +192,11 @@ fn setup_is_the_public_installation_entrypoint() {
 }
 
 #[test]
-fn get_completion_uses_only_config_keys_without_exposing_metadata() {
+fn completion_separates_ordinary_keys_and_secret_names_without_exposing_metadata() {
     let directory = tempfile::tempdir().unwrap();
     let config_dir = directory.path().join("config");
     fs::create_dir_all(&config_dir).unwrap();
-    let contents = "version = 1\n\n[variables]\nEDITOR = \"completion-editor-value\"\nAPI_TOKEN = \"completion-secret-token\"\nEMPTY = \"\"\n\n[sensitive]\nAPI_TOKEN = true\n\n[notes]\nEDITOR = \"completion-private-note\"\n";
+    let contents = "version = 1\n\n[variables]\nEDITOR = \"completion-editor-value\"\nAPI_TOKEN = \"completion-secret-token\"\nEMPTY = \"\"\n\n[sensitive]\nAPI_TOKEN = true\n\n[notes]\nEDITOR = \"completion-private-note\"\n\n[secrets.API_PRIVATE]\nsource = 'op://fixture/item/field'\nnote = 'fixture-note'\n";
     fs::write(config_dir.join("config.toml"), contents).unwrap();
     fs::write(
         config_dir.join("state.toml"),
@@ -203,38 +204,65 @@ fn get_completion_uses_only_config_keys_without_exposing_metadata() {
     )
     .unwrap();
 
-    let output = complete_get(&config_dir, "");
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(
-        stdout
-            .lines()
-            .filter(|line| !line.starts_with('-'))
-            .collect::<Vec<_>>(),
-        ["API_TOKEN", "EDITOR", "EMPTY"]
-    );
+    for command in [
+        &["get"][..],
+        &["status"],
+        &["unset"],
+        &["secret", "migrate"],
+    ] {
+        let output = complete(&config_dir, &[command, &[""]].concat());
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout
+                .lines()
+                .filter(|line| !line.starts_with('-'))
+                .collect::<Vec<_>>(),
+            ["API_TOKEN", "EDITOR", "EMPTY"],
+            "{command:?}"
+        );
+        let output = complete(&config_dir, &[command, &["ED"]].concat());
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, b"EDITOR");
+    }
+    for command in [
+        ["secret", "unset"],
+        ["secret", "status"],
+        ["exec", "--secret"],
+        ["exec", "--stdin-from"],
+    ] {
+        let output = complete(&config_dir, &[command[0], command[1], "API_"]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, b"API_PRIVATE", "{command:?}");
+    }
     assert_eq!(
         fs::read_to_string(config_dir.join("config.toml")).unwrap(),
         contents
     );
     assert!(!config_dir.join(".lock").exists());
-
-    let output = complete_get(&config_dir, "ED");
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "EDITOR");
 }
 
 #[test]
-fn get_completion_is_quiet_and_side_effect_free_for_config_errors() {
+fn key_completion_is_quiet_and_side_effect_free_for_config_errors() {
     let directory = tempfile::tempdir().unwrap();
     let config_dir = directory.path().join("config");
 
-    let output = complete_get(&config_dir, "A");
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    let check_empty = || {
+        for words in [
+            &["get", "A"][..],
+            &["unset", "A"],
+            &["secret", "unset", "A"],
+        ] {
+            let output = complete(&config_dir, words);
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+    };
+    check_empty();
     assert!(!config_dir.exists());
 
     fs::create_dir_all(&config_dir).unwrap();
@@ -243,10 +271,8 @@ fn get_completion_is_quiet_and_side_effect_free_for_config_errors() {
         "version = 1\n[variables]\nAPI_TOKEN = [\"invalid-completion-secret\"]\n",
     )
     .unwrap();
-    let output = complete_get(&config_dir, "A");
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    check_empty();
+    assert!(!config_dir.join(".lock").exists());
 
     envup()
         .env("ENVUP_CONFIG_DIR", &config_dir)
@@ -813,7 +839,14 @@ fn invalid_toml_types_do_not_echo_scalar_values() {
             assert!(stderr.contains("invalid_import_config"), "{output:?}");
             assert!(!stdout.contains(secret), "{output:?}");
             assert!(!stderr.contains(secret), "{output:?}");
-            assert!(!target_config.exists(), "{output:?}");
+            if dry_run {
+                assert!(!target_config.exists(), "{output:?}");
+            } else {
+                assert!(!target_config.join("config.toml").exists());
+                let audit = fs::read_to_string(target_config.join("audit.jsonl")).unwrap();
+                assert!(audit.contains("invalid_import_config") && !audit.contains(secret));
+                assert_eq!(fs::read_dir(&target_config).unwrap().count(), 1);
+            }
         }
     }
 }

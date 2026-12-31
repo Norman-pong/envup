@@ -127,6 +127,7 @@ fn direct_migration_retains_shell_cleanup_across_login_restore() {
     );
     let error = execute(
         Command::Unset {
+            scope: Default::default(),
             key: "API_TOKEN".into(),
         },
         &store,
@@ -306,6 +307,7 @@ fn inspections_and_expiration_never_resolve_the_password() {
         note: Some("fixture-note".into()),
         rotate_after: Some(1),
         expires: None,
+        ..Default::default()
     };
     tx.set("A", metadata, "fixture-private").unwrap();
     let mut config = store.load_config().unwrap();
@@ -315,7 +317,8 @@ fn inspections_and_expiration_never_resolve_the_password() {
     binding.expires = Some((today() + Duration::days(3)).to_string());
     binding.rotate_on = None;
     assert_eq!(reminder(binding).unwrap(), "expiring");
-    binding.expires = Some(today().to_string());
+    let expires = today().to_string();
+    binding.expires = Some(expires.clone());
     store.save_config(&config).unwrap();
     assert_eq!(
         resolve(&config, "A", &vault).unwrap_err().code(),
@@ -326,9 +329,63 @@ fn inspections_and_expiration_never_resolve_the_password() {
         assert!(response.message.contains("expired"));
         assert!(!response.message.contains("fixture"));
         assert!(!response.message.contains("native:"));
+        let text = inspect(&store, None, false, backend).unwrap().message;
+        let status = if backend.is_some() {
+            "available"
+        } else {
+            "unchecked"
+        };
+        let row = text.lines().nth(2).unwrap();
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            [
+                "A", "value", "*", "explicit", "envup", status, "expired", &expires, "-"
+            ]
+        );
+        assert!(!text.contains("fixture"));
+        assert!(!text.contains("native:"));
     }
     assert_eq!(vault.reads.get(), 1);
     for invalid in ["2026-02-29", "2026-1-01", "0030-01-+1", "无效日期"] {
         assert!(date(invalid).is_err());
+    }
+}
+
+#[test]
+fn generated_login_keeps_the_pair_out_of_config_and_output() {
+    use clap::Parser;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let vault = Vault::default();
+    let args = [
+        "envup",
+        "secret",
+        "set",
+        "TEST_ACCOUNT",
+        "--username",
+        "fixture-user",
+        "--env",
+        "dev",
+        "--generate",
+    ];
+    for flag in ["--stdin", "--confirm"] {
+        assert!(crate::cli::Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
+    }
+    let Command::Secret { command } = crate::cli::Cli::try_parse_from(args).unwrap().command else {
+        panic!()
+    };
+    let result = run(&store, command, &FakePlatform::default(), false, &vault).unwrap();
+    let config = store.load_config().unwrap();
+    let value = resolve(&config, "TEST_ACCOUNT", &vault).unwrap();
+    let (username, password) = split_login(&value).unwrap();
+    assert_eq!(username, "fixture-user");
+    assert_eq!(password.len(), 24);
+    assert!(
+        password
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    );
+    for output in [result.message, toml::to_string(&config).unwrap()] {
+        assert!(!output.contains(username) && !output.contains(password));
     }
 }

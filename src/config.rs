@@ -94,13 +94,21 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, Secret>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(rename = "environments", alias = "profiles")]
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub grants: BTreeSet<crate::scope::Grant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Secret {
     pub source: String,
+    #[serde(default)]
+    pub login: bool,
+    #[serde(default)]
+    pub manual: bool,
+    pub environment: Option<String>,
     pub note: Option<String>,
     pub expires: Option<String>,
     pub rotate_on: Option<String>,
@@ -111,7 +119,7 @@ pub struct Secret {
 pub struct Profile {
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, String>,
 }
 
@@ -150,11 +158,20 @@ impl Default for Config {
             notes: BTreeMap::new(),
             secrets: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            grants: BTreeSet::new(),
         }
     }
 }
 
 impl Config {
+    pub(crate) fn ensure_environment(&mut self, secret: &Secret) {
+        if let Some(name) = &secret.environment
+            && lookup(&self.profiles, name).is_none()
+        {
+            self.profiles.insert(name.clone(), Profile::default());
+        }
+    }
+
     pub fn portable(&self) -> Self {
         Self {
             version: self.version,
@@ -218,6 +235,9 @@ impl Config {
         for (name, profile) in &self.profiles {
             crate::profile::validate(name, profile, self)?;
         }
+        for grant in &self.grants {
+            grant.validate(self)?;
+        }
         if cfg!(windows) {
             let mut profiles = BTreeSet::new();
             if self
@@ -225,7 +245,7 @@ impl Config {
                 .keys()
                 .any(|name| !profiles.insert(normalized(name)))
             {
-                return Err(Error::Message("duplicate profile name on Windows".into()));
+                return Err(Error::Message("duplicate scope name on Windows".into()));
             }
             let mut names = BTreeSet::new();
             for key in self.variables.keys().chain(self.secrets.keys()) {
@@ -507,7 +527,7 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn ensure_private_root(root: &Path) -> Result<()> {
+pub(crate) fn ensure_private_root(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)
         .map_err(|error| io("cannot create config directory", root, error))?;
     secure_root(root)

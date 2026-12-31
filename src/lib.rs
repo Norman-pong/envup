@@ -1,4 +1,5 @@
 pub mod app;
+mod audit;
 pub mod cli;
 pub mod config;
 mod credential;
@@ -10,6 +11,7 @@ pub mod migrate;
 pub mod platform;
 pub mod profile;
 pub mod redact;
+pub mod scope;
 pub mod secret;
 mod setup;
 pub mod shell;

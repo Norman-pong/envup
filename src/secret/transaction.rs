@@ -18,7 +18,7 @@ pub(super) struct Transaction<'a> {
     pub(super) backend: &'a dyn Backend,
 }
 
-fn fresh_id() -> Result<String> {
+pub(crate) fn fresh_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|_| Error::coded("random_failed", "cannot allocate a credential identifier"))?;
@@ -49,6 +49,7 @@ impl Transaction<'_> {
                 "already registered; unset the existing binding before linking",
             ));
         }
+        config.ensure_environment(&binding);
         config.secrets.insert(key.to_owned(), binding);
         self.store.save_config(&config)?;
         Ok(Outcome::plain(format!(
@@ -69,7 +70,26 @@ impl Transaction<'_> {
             ));
         }
         let id = fresh_id()?;
-        let binding = metadata.binding(format!("native:{id}"))?;
+        let mut binding = metadata.binding(format!("native:{id}"))?;
+        if let Some(old) = config.secrets.get(&key) {
+            if old.login != binding.login
+                || (old.environment.is_some()
+                    && binding.environment.is_some()
+                    && old.environment != binding.environment)
+            {
+                return Err(Error::coded(
+                    "secret_conflict",
+                    "cannot change credential kind or environment during rotation",
+                ));
+            }
+            binding.environment = binding.environment.or_else(|| old.environment.clone());
+            binding.manual |= old.manual;
+        }
+        if binding.manual {
+            config.grants.retain(|g| g.resource != key);
+        }
+        super::validate_record(&binding, value)?;
+        config.ensure_environment(&binding);
         let old = config.secrets.insert(key.clone(), binding);
         let previous = old
             .as_ref()
@@ -152,9 +172,10 @@ impl Transaction<'_> {
         }) {
             return Err(Error::coded(
                 "secret_in_use",
-                format!("{name} is bound to a profile; remove the binding first"),
+                format!("{name} is bound to an environment or project; remove the binding first"),
             ));
         }
+        config.grants.retain(|g| g.resource != name);
         let binding = config.secrets.remove(&name).expect("validated binding");
         if let Some(id) = binding.source.strip_prefix("native:") {
             state.credential_cleanup.insert(id.to_owned());
@@ -232,9 +253,9 @@ impl Transaction<'_> {
         config.notes.remove(&name);
         config.sensitive.remove(&name);
         let id = fresh_id()?;
-        config
-            .secrets
-            .insert(name.clone(), metadata.binding(format!("native:{id}"))?);
+        let binding = metadata.binding(format!("native:{id}"))?;
+        config.ensure_environment(&binding);
+        config.secrets.insert(name.clone(), binding);
         config.validate()?;
         super::require(&config, &name)?;
         if dry_run {

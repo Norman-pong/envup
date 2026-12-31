@@ -1,9 +1,9 @@
 [package]
 name = "envup"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Synchronize persistent environment variables across shells and user sessions"
+description = "Manage local environments and credentials for people and agents"
 license = "MIT"
 readme = "README.md"
 documentation = "https://docs.rs/envup"

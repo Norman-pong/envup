@@ -54,6 +54,9 @@ fn completion_fixture(config_dir: &std::path::Path) {
         "ENVUP_GET_OTHER".to_owned(),
         "completion-other-value".to_owned(),
     );
+    config
+        .variables
+        .insert("ENVUP_UNSET_TARGET".into(), "fixture-only".into());
     config.notes.insert(
         "ENVUP_GET_EDITOR".to_owned(),
         "completion-private-note".to_owned(),
@@ -242,7 +245,7 @@ mod unix {
     #[test]
     fn fish_tab_completion_lists_only_matching_candidates() {
         let script = format!(
-            "{}\ncomplete -C 'envup '\ncomplete -C 'envup import '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import fish --'\ncomplete -C 'envup get ENVUP_GET_E'\n",
+            "{}\ncomplete -C 'envup '\ncomplete -C 'envup import '\ncomplete -C 'envup setup --shell '\ncomplete -C 'envup import fish --'\ncomplete -C 'envup get ENVUP_GET_E'\ncomplete -C 'envup unset ENVUP_UNS'\n",
             integration(ShellKind::Fish)
         );
         let Some(output) = completion_output("fish", ShellKind::Fish, &script) else {
@@ -263,6 +266,7 @@ mod unix {
         }
         assert!(candidates.contains(&"--skip-path"), "{output}");
         assert!(candidates.contains(&"ENVUP_GET_EDITOR"), "{output}");
+        assert!(candidates.contains(&"ENVUP_UNSET_TARGET"), "{output}");
         assert!(!candidates.contains(&"ENVUP_GET_OTHER"), "{output}");
         assert!(!output.contains("completion-editor-value"), "{output}");
         assert!(!output.contains("completion-private-note"), "{output}");
@@ -302,6 +306,10 @@ COMP_WORDS=(envup get ENVUP_GET_E)
 COMP_CWORD=2
 "$completion_function" envup ENVUP_GET_E get
 printf '%s\n' "${COMPREPLY[@]}"
+COMP_WORDS=(envup unset ENVUP_UNS)
+COMP_CWORD=2
+"$completion_function" envup ENVUP_UNS unset
+printf '%s\n' "${COMPREPLY[@]}"
 "#,
         ) else {
             return;
@@ -318,6 +326,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             assert!(candidates.contains(&candidate.as_str()), "{output}");
         }
         assert!(candidates.contains(&"ENVUP_GET_EDITOR"), "{output}");
+        assert!(candidates.contains(&"ENVUP_UNSET_TARGET"), "{output}");
         assert!(!candidates.contains(&"ENVUP_GET_OTHER"), "{output}");
         assert!(!output.contains("completion-editor-value"), "{output}");
         assert!(!output.contains("completion-private-note"), "{output}");
@@ -351,6 +360,9 @@ CURRENT=3
 words=(envup get ENVUP_GET_E)
 CURRENT=3
 "${_comps[envup]}"
+words=(envup unset ENVUP_UNS)
+CURRENT=3
+"${_comps[envup]}"
 "#,
         ) else {
             return;
@@ -378,6 +390,10 @@ CURRENT=3
         }
         assert!(
             output.lines().any(|line| line == "ENVUP_GET_EDITOR"),
+            "{output}"
+        );
+        assert!(
+            output.lines().any(|line| line == "ENVUP_UNSET_TARGET"),
             "{output}"
         );
         assert!(
@@ -680,6 +696,7 @@ Write-EnvupCompletion 'envup import '
 Write-EnvupCompletion 'envup setup --shell '
 Write-EnvupCompletion 'envup import fish '
 Write-EnvupCompletion 'envup get ENVUP_GET_E'
+Write-EnvupCompletion 'envup unset ENVUP_UNS'
 "#,
         );
         let output = Command::new(program)
@@ -709,6 +726,7 @@ Write-EnvupCompletion 'envup get ENVUP_GET_E'
         }
         assert!(candidates.contains(&"--skip-path"), "{output}");
         assert!(candidates.contains(&"ENVUP_GET_EDITOR"), "{output}");
+        assert!(candidates.contains(&"ENVUP_UNSET_TARGET"), "{output}");
         assert!(!candidates.contains(&"ENVUP_GET_OTHER"), "{output}");
         assert!(!output.contains("completion-editor-value"), "{output}");
         assert!(!output.contains("completion-private-note"), "{output}");

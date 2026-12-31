@@ -54,6 +54,7 @@ pub fn execute(
 ) -> Result<Outcome> {
     match command {
         Command::Set {
+            scope,
             key,
             value,
             stdin,
@@ -69,6 +70,17 @@ pub fn execute(
                 (None, true) => Some(read_prefix(std::io::stdin().lock())?),
                 (None, false) => None,
             };
+            if let Some(name) = scope.name()? {
+                if note.is_some() {
+                    return Err(Error::coded(
+                        "invalid_arguments",
+                        "--note is for global variables",
+                    ));
+                }
+                let value = value
+                    .ok_or_else(|| Error::coded("invalid_arguments", "missing ordinary value"))?;
+                return crate::scope::update(store, &name, &key, Some(value));
+            }
             match (value, note) {
                 (Some(value), note) => set(
                     &key,
@@ -84,14 +96,25 @@ pub fn execute(
                 )),
             }
         }
-        Command::Unset { key } => unset(&key, store, platform, shell_assisted),
-        Command::Get { key, json, reveal } => get(
-            store,
-            &key,
+        Command::Unset { key, scope } => match scope.name()? {
+            Some(name) => crate::scope::update(store, &name, &key, None),
+            None => unset(&key, store, platform, shell_assisted),
+        },
+        Command::Get {
+            key,
             json,
             reveal,
-            platform.keys_are_case_insensitive(),
-        ),
+            scope,
+        } => match scope.name()? {
+            Some(name) => crate::scope::inspect(store, &name, Some(&key), json, reveal),
+            None => get(
+                store,
+                &key,
+                json,
+                reveal,
+                platform.keys_are_case_insensitive(),
+            ),
+        },
         Command::Status { key, json } => status(store, platform, key, json),
         Command::Exec(args) => crate::exec::run(store, args, platform.keys_are_case_insensitive()),
         Command::Secret { command } => crate::secret::run(
@@ -101,19 +124,37 @@ pub fn execute(
             shell_assisted,
             &crate::credential::Native,
         ),
+        Command::Grant(g) => crate::scope::change(store, g, true),
+        Command::Revoke(g) => crate::scope::change(store, g, false),
+        Command::Grants { json } => crate::scope::grants(store, json),
         Command::Profile { command } => crate::profile::run(store, command),
         Command::Diff { left, right, json } => crate::profile::diff(store, &left, &right, json),
         Command::Audit {
+            filters,
             json,
             fail_on_issues,
-        } => crate::inspection::audit(store, json, fail_on_issues),
+        } => {
+            if filters.issues || fail_on_issues {
+                crate::inspection::audit(store, json, fail_on_issues)
+            } else {
+                crate::audit::history(store, &filters, json)
+            }
+        }
         Command::Check(args) => crate::inspection::check(store, args, &crate::credential::Native),
         Command::Template { name } => crate::formats::template(&name),
         Command::List {
+            scope,
             issues,
             json,
             fail_on_issues,
-        } => list(store, platform, issues, json, fail_on_issues),
+        } => match scope.name()? {
+            Some(_) if issues || fail_on_issues => Err(Error::coded(
+                "invalid_arguments",
+                "session checks are for global variables",
+            )),
+            Some(name) => crate::scope::inspect(store, &name, None, json, false),
+            None => list(store, platform, issues, json, fail_on_issues),
+        },
         Command::Version => Ok(Outcome::plain(format!(
             "envup {}\n",
             env!("CARGO_PKG_VERSION")
@@ -167,6 +208,14 @@ fn get(
     validate_key(key)?;
     let config = store.load_config()?;
     let key = config_key(&config, key, case_insensitive).ok_or_else(|| {
+        if !json
+            && let Some(name) = crate::config::lookup_for_platform(&config.secrets, key, case_insensitive)
+        {
+            return Error::coded(
+                "key_not_found",
+                format!("{name} is private. Check `envup secret status {name}` or use `envup exec --secret {name} -- program`."),
+            );
+        }
         Error::coded(
             "key_not_found",
             format!("environment variable {key} is not managed"),
@@ -1286,7 +1335,7 @@ fn list(
     })
 }
 
-fn render_table(rows: &[Vec<String>], headers: &[&str]) -> String {
+pub(crate) fn render_table(rows: &[Vec<String>], headers: &[&str]) -> String {
     let mut widths = headers
         .iter()
         .map(|header| UnicodeWidthStr::width(*header))
@@ -1481,6 +1530,7 @@ pub(crate) mod tests {
 
     fn set_command(key: &str, value: &str) -> Command {
         Command::Set {
+            scope: Default::default(),
             key: key.to_owned(),
             value: Some(value.to_owned()),
             stdin: false,
@@ -1703,6 +1753,7 @@ pub(crate) mod tests {
         started_rx.recv().unwrap();
         execute(
             Command::Unset {
+                scope: Default::default(),
                 key: key.to_owned(),
             },
             &store,
@@ -1781,6 +1832,7 @@ pub(crate) mod tests {
 
         let outcome = execute(
             Command::Unset {
+                scope: Default::default(),
                 key: "EDITOR".to_owned(),
             },
             &store,
@@ -1840,6 +1892,7 @@ pub(crate) mod tests {
 
             let listing = execute(
                 Command::List {
+                    scope: Default::default(),
                     issues: false,
                     json: true,
                     fail_on_issues: false,
@@ -1936,6 +1989,7 @@ pub(crate) mod tests {
         assert!(
             execute(
                 Command::Unset {
+                    scope: Default::default(),
                     key: "OLD".to_owned(),
                 },
                 &store,
@@ -1981,6 +2035,7 @@ pub(crate) mod tests {
         assert_eq!(store.load_config().unwrap().variables["Path"], "updated");
         let outcome = execute(
             Command::Unset {
+                scope: Default::default(),
                 key: "path".to_owned(),
             },
             &store,
@@ -2001,6 +2056,7 @@ pub(crate) mod tests {
         let platform = FakePlatform::default();
         execute(
             Command::Set {
+                scope: Default::default(),
                 key: "EDITOR".to_owned(),
                 value: Some("nvim".to_owned()),
                 stdin: false,
@@ -2024,6 +2080,7 @@ pub(crate) mod tests {
         let installs_before_note = *platform.installs.lock().unwrap();
         let outcome = execute(
             Command::Set {
+                scope: Default::default(),
                 key: "EDITOR".to_owned(),
                 value: None,
                 stdin: false,
@@ -2042,6 +2099,7 @@ pub(crate) mod tests {
 
         execute(
             Command::Set {
+                scope: Default::default(),
                 key: "EDITOR".to_owned(),
                 value: None,
                 stdin: false,
@@ -2056,6 +2114,7 @@ pub(crate) mod tests {
 
         execute(
             Command::Set {
+                scope: Default::default(),
                 key: "EDITOR".to_owned(),
                 value: None,
                 stdin: false,
@@ -2068,6 +2127,7 @@ pub(crate) mod tests {
         .unwrap();
         execute(
             Command::Unset {
+                scope: Default::default(),
                 key: "EDITOR".to_owned(),
             },
             &store,
@@ -2079,6 +2139,7 @@ pub(crate) mod tests {
 
         let missing = execute(
             Command::Set {
+                scope: Default::default(),
                 key: "MISSING".to_owned(),
                 value: None,
                 stdin: false,
@@ -2212,6 +2273,7 @@ pub(crate) mod tests {
         execute(set_command("PATH", &path), &store, &platform, true).unwrap();
         execute(
             Command::Set {
+                scope: Default::default(),
                 key: "PATH".to_owned(),
                 value: None,
                 stdin: false,
@@ -2224,6 +2286,7 @@ pub(crate) mod tests {
         .unwrap();
         let outcome = execute(
             Command::List {
+                scope: Default::default(),
                 issues: false,
                 json: false,
                 fail_on_issues: false,
@@ -2244,6 +2307,7 @@ pub(crate) mod tests {
         store.save_config(&config).unwrap();
         let outcome = execute(
             Command::List {
+                scope: Default::default(),
                 issues: false,
                 json: false,
                 fail_on_issues: false,
@@ -2267,6 +2331,7 @@ pub(crate) mod tests {
         *platform.integration_issue.lock().unwrap() = Some("test integration drift".to_owned());
         let outcome = execute(
             Command::List {
+                scope: Default::default(),
                 issues: true,
                 json: false,
                 fail_on_issues: false,
@@ -2295,6 +2360,7 @@ pub(crate) mod tests {
         let platform = FakePlatform::default();
         let outcome = execute(
             Command::List {
+                scope: Default::default(),
                 issues: false,
                 json: true,
                 fail_on_issues: true,
@@ -2619,6 +2685,7 @@ pub(crate) mod tests {
 
         let outcome = execute(
             Command::List {
+                scope: Default::default(),
                 issues: true,
                 json: false,
                 fail_on_issues: false,
@@ -2632,6 +2699,7 @@ pub(crate) mod tests {
         store.save_state(&State::default()).unwrap();
         let outcome = execute(
             Command::List {
+                scope: Default::default(),
                 issues: true,
                 json: false,
                 fail_on_issues: false,

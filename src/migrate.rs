@@ -217,7 +217,7 @@ fn parse_config_file(path: &Path) -> Result<Config> {
             ),
         )
     })?;
-    if !config.secrets.is_empty() || !config.profiles.is_empty() {
+    if !config.grants.is_empty() || !config.secrets.is_empty() || !config.profiles.is_empty() {
         return Err(Error::coded(
             "invalid_import_config",
             format!(
@@ -334,6 +334,7 @@ fn apply_import_config(
     Config {
         secrets: current.secrets.clone(),
         profiles: current.profiles.clone(),
+        grants: current.grants.clone(),
         ..imported.clone()
     }
 }

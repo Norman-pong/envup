@@ -11,7 +11,111 @@ fn envup(root: &Path) -> Command {
 }
 
 #[test]
-fn missing_secret_blocks_launch_and_previews_never_create_a_store() {
+fn secret_help_and_empty_tables_explain_the_next_step_without_creating_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("absent");
+    envup(&root)
+        .arg("secret")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "envup secret set API_TOKEN --confirm",
+        ))
+        .stderr(predicate::str::contains(
+            "envup exec --secret API_TOKEN -- program",
+        ));
+    for command in ["list", "status"] {
+        envup(&root)
+            .args(["secret", command])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No secrets registered"))
+            .stdout(predicate::str::contains("envup secret set"));
+    }
+    assert!(!root.exists());
+}
+
+#[test]
+fn secret_tables_label_columns_and_keep_cleanup_notices_out_of_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let config = "version = 1
+[secrets.DEMO]
+source='op://fixture/item/field'
+note='fixture-note'
+[secrets.LONGER_PRIVATE_KEY]
+source='op://fixture/other/field'
+expires='2000-01-01'
+rotate_on='1999-12-01'
+";
+    fs::write(root.join("config.toml"), config).unwrap();
+    fs::write(
+        root.join("state.toml"),
+        "version = 1\ncredential_cleanup = ['0123456789abcdef0123456789abcdef']\n",
+    )
+    .unwrap();
+    for (args, status) in [
+        (&["secret", "list"][..], "unchecked"),
+        (&["secret", "status", "DEMO"], "unsupported"),
+    ] {
+        let mut command = envup(root);
+        command.env("PATH", root).args(args);
+        let output = command.assert().success().stderr("");
+        let text = std::str::from_utf8(&output.get_output().stdout).unwrap();
+        assert!(!text.contains("fixture") && !text.contains("0123456789abcdef"));
+        let mut lines = text.lines();
+        let header = lines.next().unwrap();
+        let columns = "KEY TYPE ENV POLICY PROVIDER STATUS REMINDER EXPIRES ROTATE_ON";
+        assert!(header.split_whitespace().eq(columns.split_whitespace()));
+        assert!(lines.next().unwrap().starts_with("---"));
+        let first = lines.next().unwrap();
+        let cells = [
+            "DEMO",
+            "value",
+            "*",
+            "explicit",
+            "1password",
+            status,
+            "ok",
+            "-",
+            "-",
+        ];
+        assert!(first.split_whitespace().eq(cells));
+        for (column, cell) in columns.split_whitespace().zip(cells) {
+            assert!(
+                first[header.find(column).unwrap()..].starts_with(cell),
+                "{text}"
+            );
+        }
+        if args[1] == "list" {
+            let second = "LONGER_PRIVATE_KEY value * explicit 1password unchecked expired 2000-01-01 1999-12-01";
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .eq(second.split_whitespace())
+            );
+        }
+        assert!(lines.next().unwrap().contains("envup secret cleanup"));
+        assert!(lines.next().is_none());
+        let output = command.arg("--json").assert().success().stderr("");
+        let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["cleanup_pending"], true);
+        assert_eq!(
+            json["secrets"][0],
+            serde_json::json!({
+                "key":"DEMO","kind":"value","environment":null,"manual":false,"provider": "1password", "status": status,
+                "reminder": "ok", "expires": null, "rotate_on": null
+            })
+        );
+    }
+    assert!(!root.join(".lock").exists());
+}
+
+#[test]
+fn previews_are_read_only_and_actual_denials_are_audited() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("absent");
     for args in [
@@ -21,12 +125,18 @@ fn missing_secret_blocks_launch_and_previews_never_create_a_store() {
     ] {
         envup(&root).args(args).assert().success();
     }
+    assert!(!root.exists());
     envup(&root)
         .args(["exec", "--secret", "UNREGISTERED", "--", "never-run"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not registered"));
-    assert!(!root.exists());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert!(
+        fs::read_to_string(root.join("audit.jsonl"))
+            .unwrap()
+            .contains("secret_not_found")
+    );
 }
 
 #[test]
@@ -34,18 +144,9 @@ fn profile_diff_and_preview_are_value_free() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     for name in ["dev", "prod"] {
+        envup(root).args(["env", "create", name]).assert().success();
         envup(root)
-            .args(["profile", "create", name])
-            .assert()
-            .success();
-        envup(root)
-            .args([
-                "profile",
-                "set",
-                name,
-                "APP_MODE",
-                &format!("fixture-{name}"),
-            ])
+            .args(["env", "set", name, "APP_MODE", &format!("fixture-{name}")])
             .assert()
             .success();
     }
@@ -56,7 +157,7 @@ fn profile_diff_and_preview_are_value_free() {
         .stdout(predicate::str::contains("different"))
         .stdout(predicate::str::contains("fixture-").not());
     envup(root)
-        .args(["exec", "--profile", "dev", "--dry-run", "--", "never-run"])
+        .args(["exec", "--env", "dev", "--dry-run", "--", "never-run"])
         .assert()
         .success()
         .stdout(predicate::str::contains("APP_MODE"))
@@ -157,9 +258,17 @@ fn ordinary_checks_and_migration_preview_are_value_free_and_do_not_create_locks(
             .stdout(predicate::str::contains("fixture").not())
             .stderr(predicate::str::contains("fixture").not());
     }
+    envup(root)
+        .args(["get", "OLD", "--reveal"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("envup secret status OLD"))
+        .stderr(predicate::str::contains("envup exec --secret OLD"))
+        .stderr(predicate::str::contains("fixture").not())
+        .stderr(predicate::str::contains("FIXTURE_FORBIDDEN").not());
     for args in [
-        &["get", "OLD", "--reveal"][..],
-        &["exec", "--secret", "OLD", "--", "never-run"],
+        &["exec", "--secret", "OLD", "--", "never-run"][..],
         &["exec", "--clean", "--keep", "OLD", "--", "never-run"],
         &["secret", "set", "KEY", "fixture-forbidden"],
         &["secret", "set", "KEY", "--stdin", "--confirm"],
@@ -190,7 +299,11 @@ fn ordinary_checks_and_migration_preview_are_value_free_and_do_not_create_locks(
         fs::read_to_string(root.join("config.toml")).unwrap(),
         config
     );
-    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    let audit = fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    assert!(!audit.contains("fixture-"));
+    assert!(audit.contains("secret_expired"));
+    assert!(!root.join(".lock").exists());
 }
 
 #[cfg(unix)]
@@ -217,9 +330,9 @@ fn external_credentials_are_read_once_only_after_preflight_for_the_requested_chi
     };
     for args in [
         &["secret", "link", "PRIVATE_SOURCE", "op://vault/item/field"][..],
-        &["profile", "create", "dev"],
-        &["profile", "set", "dev", "MODE", "dev"],
-        &["profile", "bind", "dev", "TOKEN", "PRIVATE_SOURCE"],
+        &["env", "create", "dev"],
+        &["env", "set", "dev", "MODE", "dev"],
+        &["env", "bind", "dev", "TOKEN", "PRIVATE_SOURCE"],
         &[
             "exec",
             "/bin/sh",
@@ -228,7 +341,7 @@ fn external_credentials_are_read_once_only_after_preflight_for_the_requested_chi
         ],
         &[
             "exec",
-            "--profile",
+            "--env",
             "dev",
             "--dry-run",
             "--json",
@@ -243,13 +356,20 @@ fn external_credentials_are_read_once_only_after_preflight_for_the_requested_chi
             .success()
             .stdout(predicate::str::contains("fixture").not());
     }
-    invoke(&["check", "--profile", "dev", "--json"])
+    invoke(&["check", "--env", "dev", "--json"])
         .assert()
         .code(3)
         .stdout(predicate::str::contains("unknown"));
     for opts in [
-        &["--profile", "dev", "--require", "ABSENT"][..],
-        &["--profile", "dev", "--env", "TOKEN=fixture-conflict"],
+        &["--env", "dev", "--require", "ABSENT"][..],
+        &[
+            "--env",
+            "dev",
+            "--use",
+            "TOKEN",
+            "--set",
+            "TOKEN=fixture-conflict",
+        ],
         &["--secret", "UNRELATED=PRIVATE_SOURCE"],
         &[
             "--secret",
@@ -276,9 +396,11 @@ exit 17"#;
     invoke(&[
         "exec",
         "--clean",
-        "--profile",
-        "dev",
         "--env",
+        "dev",
+        "--use",
+        "TOKEN",
+        "--set",
         "PLAIN=ok",
         "--require",
         "TOKEN,PLAIN",

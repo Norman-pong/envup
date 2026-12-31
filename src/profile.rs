@@ -11,26 +11,26 @@ use crate::error::{Error, Result};
 
 #[derive(Debug, Subcommand)]
 pub enum ProfileCommand {
-    #[command(about = "Create a profile")]
+    #[command(about = "Create an environment or project")]
     Create {
-        #[arg(help = "Profile name")]
+        #[arg(help = "ENV or ENV/PROJECT")]
         name: String,
     },
-    #[command(about = "List profiles")]
+    #[command(about = "List environments and projects")]
     List {
         #[arg(long, help = "Print a structured JSON result without values")]
         json: bool,
     },
-    #[command(about = "Show a profile without values")]
+    #[command(about = "Show an environment or project without values")]
     Show {
-        #[arg(help = "Profile name")]
+        #[arg(help = "ENV or ENV/PROJECT")]
         name: String,
         #[arg(long, help = "Print a structured JSON result without values")]
         json: bool,
     },
-    #[command(about = "Set a profile variable value")]
+    #[command(about = "Set a scoped variable value")]
     Set {
-        #[arg(help = "Profile name")]
+        #[arg(help = "ENV or ENV/PROJECT")]
         name: String,
         #[arg(help = "Variable name")]
         key: String,
@@ -38,7 +38,7 @@ pub enum ProfileCommand {
             value_name = "VALUE",
             required_unless_present_any = ["stdin"],
             allow_hyphen_values = true,
-            help = "Literal value to set in the profile"
+            help = "Literal value to set in the selected scope"
         )]
         value: Option<String>,
         #[arg(
@@ -48,25 +48,25 @@ pub enum ProfileCommand {
         )]
         stdin: bool,
     },
-    #[command(about = "Bind a profile target variable to a registered secret")]
+    #[command(about = "Bind a scoped target variable to a registered secret")]
     Bind {
-        #[arg(help = "Profile name")]
+        #[arg(help = "ENV or ENV/PROJECT")]
         name: String,
         #[arg(help = "Target variable name")]
         target: String,
         #[arg(help = "Registered secret name")]
         source: String,
     },
-    #[command(about = "Remove a variable or secret binding from a profile")]
+    #[command(about = "Remove a variable or secret binding from a scope")]
     Unset {
-        #[arg(help = "Profile name")]
+        #[arg(help = "ENV or ENV/PROJECT")]
         name: String,
         #[arg(help = "Variable or secret target name")]
         key: String,
     },
-    #[command(about = "Delete a profile")]
+    #[command(about = "Delete an environment or project")]
     Delete {
-        #[arg(help = "Profile name")]
+        #[arg(help = "ENV or ENV/PROJECT")]
         name: String,
     },
 }
@@ -101,11 +101,12 @@ pub(crate) fn run(store: &Store, command: ProfileCommand) -> Result<Outcome> {
                 (None, true) => read_prefix(std::io::stdin().lock())?,
                 (None, false) => {
                     return Err(Error::Message(
-                        "profile set requires VALUE or --stdin".to_owned(),
+                        "env set requires VALUE or --stdin".to_owned(),
                     ));
                 }
             };
-            set(store, &name, &key, &value)
+            validate_profile_name(&name)?;
+            crate::scope::update(store, &name, &key, Some(value))
         }
         ProfileCommand::Bind {
             name,
@@ -159,19 +160,38 @@ pub(crate) fn diff(store: &Store, left: &str, right: &str, json: bool) -> Result
 pub(crate) fn validate(name: &str, profile: &Profile, config: &Config) -> Result<()> {
     validate_profile_name(name)?;
 
+    if let Some((env, _)) = name.split_once('/')
+        && let Some(parent) = lookup(&config.profiles, env)
+    {
+        let inherited = &config.profiles[parent];
+        if profile
+            .variables
+            .keys()
+            .any(|k| lookup(&inherited.secrets, k).is_some())
+            || profile
+                .secrets
+                .keys()
+                .any(|k| lookup(&inherited.variables, k).is_some())
+        {
+            return Err(Error::coded(
+                "secret_conflict",
+                "project cannot change an inherited target between ordinary and private",
+            ));
+        }
+    }
     let mut variable_names = BTreeSet::new();
     for (key, value) in &profile.variables {
         validate_key(key)?;
         validate_value(value)?;
         if !variable_names.insert(normalized(key)) {
             return Err(Error::Message(format!(
-                "variable name {key} conflicts with another name in profile {name}"
+                "variable name {key} conflicts with another name in scope {name}"
             )));
         }
         if lookup(&config.secrets, key).is_some() {
             return Err(Error::coded(
                 "secret_conflict",
-                format!("profile {name} variable {key} conflicts with a secret alias"),
+                format!("scope {name} variable {key} conflicts with a secret alias"),
             ));
         }
     }
@@ -182,31 +202,40 @@ pub(crate) fn validate(name: &str, profile: &Profile, config: &Config) -> Result
         crate::secret::validate_alias(source)?;
         if !secret_targets.insert(normalized(target)) {
             return Err(Error::Message(format!(
-                "secret target {target} conflicts with another name in profile {name}"
+                "secret target {target} conflicts with another name in scope {name}"
             )));
         }
-        if lookup(&config.secrets, source).is_none() {
+        let Some(alias) = lookup(&config.secrets, source) else {
             return Err(Error::coded(
                 "secret_not_found",
-                format!("profile {name} binds {target} to an unregistered secret"),
+                format!("scope {name} binds {target} to an unregistered secret"),
             ));
+        };
+        if config.secrets[alias]
+            .environment
+            .as_deref()
+            .is_some_and(|env| {
+                normalized(env) != normalized(name.split('/').next().unwrap_or(name))
+            })
+        {
+            return Err(crate::scope::denied());
         }
         if lookup(&config.secrets, target).is_some() && normalized(target) != normalized(source) {
             return Err(Error::coded(
                 "secret_conflict",
-                format!("profile {name} target {target} is registered to another secret"),
+                format!("scope {name} target {target} is registered to another secret"),
             ));
         }
         if variable_names.contains(&normalized(target)) {
             return Err(Error::coded(
                 "secret_conflict",
-                format!("profile {name} uses {target} as both a variable and a secret alias"),
+                format!("scope {name} uses {target} as both a variable and a secret alias"),
             ));
         }
         if lookup(&config.variables, target).is_some() {
             return Err(Error::coded(
                 "secret_conflict",
-                format!("profile {name} secret target {target} conflicts with a global variable"),
+                format!("scope {name} secret target {target} conflicts with a global variable"),
             ));
         }
     }
@@ -228,16 +257,16 @@ fn mutate(
     Ok(outcome)
 }
 
-fn create(store: &Store, name: &str) -> Result<Outcome> {
+pub(crate) fn create(store: &Store, name: &str) -> Result<Outcome> {
     mutate(store, name, |config, existing| {
         if existing.is_some() {
             return Err(Error::coded(
                 "profile_exists",
-                format!("profile {name} already exists"),
+                format!("scope {name} already exists"),
             ));
         }
         config.profiles.insert(name.to_owned(), Profile::default());
-        Ok(Outcome::plain(format!("Profile {name} created.\n")))
+        Ok(Outcome::plain(format!("Scope {name} created.\n")))
     })
 }
 
@@ -247,12 +276,12 @@ fn list(store: &Store, json: bool) -> Result<Outcome> {
         let profiles = config.profiles.keys().cloned().collect::<Vec<_>>();
         let output = json!({
             "schema": 1,
-            "profiles": profiles,
+            "scopes": profiles,
         });
         return Ok(Outcome::plain(format!("{output}\n")));
     }
     if config.profiles.is_empty() {
-        return Ok(Outcome::plain("No profiles.\n".to_owned()));
+        return Ok(Outcome::plain("No environments or projects.\n".to_owned()));
     }
     let mut output = String::new();
     for name in config.profiles.keys() {
@@ -279,14 +308,14 @@ fn show(store: &Store, name: &str, json: bool) -> Result<Outcome> {
             .collect::<Vec<_>>();
         let output = json!({
             "schema": 1,
-            "profile": profile_name,
+            "scope": profile_name,
             "variables": variables,
             "secrets": secrets,
         });
         return Ok(Outcome::plain(format!("{output}\n")));
     }
 
-    let mut output = format!("Profile {profile_name}\n");
+    let mut output = format!("Scope {profile_name}\n");
     if profile.variables.is_empty() && profile.secrets.is_empty() {
         output.push_str("No variables or secret bindings.\n");
         return Ok(Outcome::plain(output));
@@ -312,41 +341,17 @@ fn show(store: &Store, name: &str, json: bool) -> Result<Outcome> {
     Ok(Outcome::plain(output))
 }
 
-fn set(store: &Store, name: &str, key: &str, value: &str) -> Result<Outcome> {
-    validate_key(key)?;
-    validate_value(value)?;
-    mutate(store, name, |config, profile_key| {
-        let profile_key = profile_key.ok_or_else(|| profile_not_found(name))?;
-        let profile = config
-            .profiles
-            .get_mut(profile_key)
-            .ok_or_else(|| profile_not_found(name))?;
-        let stored_key = lookup(&profile.variables, key)
-            .map(str::to_owned)
-            .unwrap_or_else(|| key.to_owned());
-        profile
-            .variables
-            .insert(stored_key.clone(), value.to_owned());
-        Ok(Outcome::plain(format!(
-            "Profile {profile_key}: {stored_key} set.\n"
-        )))
-    })
-}
-
 fn bind(store: &Store, name: &str, target: &str, source: &str) -> Result<Outcome> {
     crate::secret::validate_alias(target)?;
     crate::secret::validate_alias(source)?;
     mutate(store, name, |config, profile_key| {
-        let profile_key = profile_key.ok_or_else(|| profile_not_found(name))?;
+        let profile_key = profile_key.unwrap_or(name);
         let canonical_source = lookup(&config.secrets, source)
             .map(str::to_owned)
             .ok_or_else(|| {
                 Error::coded("secret_not_found", "private variable is not registered")
             })?;
-        let profile = config
-            .profiles
-            .get_mut(profile_key)
-            .ok_or_else(|| profile_not_found(name))?;
+        let profile = config.profiles.entry(profile_key.to_owned()).or_default();
         let stored_target = lookup(&profile.secrets, target)
             .map(str::to_owned)
             .unwrap_or_else(|| target.to_owned());
@@ -354,7 +359,7 @@ fn bind(store: &Store, name: &str, target: &str, source: &str) -> Result<Outcome
             .secrets
             .insert(stored_target.clone(), canonical_source.clone());
         Ok(Outcome::plain(format!(
-            "Profile {profile_key}: {stored_target} bound to {canonical_source}.\n"
+            "Scope {profile_key}: {stored_target} bound to {canonical_source}.\n"
         )))
     })
 }
@@ -376,11 +381,11 @@ fn unset(store: &Store, name: &str, key: &str) -> Result<Outcome> {
         } else {
             return Err(Error::coded(
                 "key_not_found",
-                format!("profile {profile_key} has no variable or secret binding {key}"),
+                format!("scope {profile_key} has no variable or secret binding {key}"),
             ));
         };
         Ok(Outcome::plain(format!(
-            "Profile {profile_key}: {removed} unset.\n"
+            "Scope {profile_key}: {removed} unset.\n"
         )))
     })
 }
@@ -388,8 +393,11 @@ fn unset(store: &Store, name: &str, key: &str) -> Result<Outcome> {
 fn delete(store: &Store, name: &str) -> Result<Outcome> {
     mutate(store, name, |config, profile_key| {
         let profile_key = profile_key.ok_or_else(|| profile_not_found(name))?;
+        config
+            .grants
+            .retain(|g| format!("{}/{}", g.env, g.project) != profile_key);
         config.profiles.remove(profile_key);
-        Ok(Outcome::plain(format!("Profile {profile_key} deleted.\n")))
+        Ok(Outcome::plain(format!("Scope {profile_key} deleted.\n")))
     })
 }
 
@@ -404,20 +412,31 @@ fn find_profile<'a>(config: &'a Config, name: &str) -> Result<(&'a str, &'a Prof
 }
 
 fn profile_not_found(name: &str) -> Error {
-    Error::coded("profile_not_found", format!("profile {name} not found"))
+    Error::coded("profile_not_found", format!("scope {name} not found"))
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {
+    if let Some((env, project)) = name.split_once('/') {
+        validate_label(env)?;
+        return validate_label(project);
+    }
+    validate_label(name)
+}
+
+pub(crate) fn validate_label(name: &str) -> Result<()> {
     let mut characters = name.chars();
     let valid_first = characters
         .next()
         .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
-    if !valid_first
+    if name.len() > 128
+        || !valid_first
         || !characters.all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
         })
     {
-        return Err(Error::Message("invalid profile name".to_owned()));
+        return Err(Error::Message(
+            "invalid environment, project or agent name".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -515,6 +534,9 @@ mod tests {
     fn secret(source: &str) -> Secret {
         Secret {
             source: source.to_owned(),
+            login: false,
+            manual: false,
+            environment: None,
             note: None,
             expires: None,
             rotate_on: None,
@@ -808,7 +830,7 @@ mod tests {
         .unwrap();
         let output: serde_json::Value = serde_json::from_str(&show_json.message).unwrap();
         assert_eq!(output["schema"], 1);
-        assert_eq!(output["profile"], "dev");
+        assert_eq!(output["scope"], "dev");
         assert_eq!(output["variables"][0], "APP_MODE");
         assert!(output["secrets"].as_array().unwrap().is_empty());
         assert!(!show_json.message.contains("fixture-dev-value"));
@@ -820,7 +842,7 @@ mod tests {
         let listed_json = run(&store, ProfileCommand::List { json: true }).unwrap();
         let output: serde_json::Value = serde_json::from_str(&listed_json.message).unwrap();
         assert_eq!(output["schema"], 1);
-        assert_eq!(output["profiles"][0], "dev");
+        assert_eq!(output["scopes"][0], "dev");
         assert!(!listed_json.message.contains("fixture-dev-value"));
 
         let error = run(
@@ -979,7 +1001,7 @@ mod tests {
 
         let listed = run(&store, ProfileCommand::List { json: true }).unwrap();
         let output: serde_json::Value = serde_json::from_str(&listed.message).unwrap();
-        assert!(output["profiles"].as_array().unwrap().is_empty());
+        assert!(output["scopes"].as_array().unwrap().is_empty());
         assert!(!root.exists());
 
         let error = run(
@@ -1007,7 +1029,10 @@ mod tests {
 
         for name in ["bad name", "bad\nname", "\u{1b}[31mbad", "bad\0name"] {
             let error = validate(name, &Profile::default(), &config).unwrap_err();
-            assert_eq!(error.to_string(), "invalid profile name");
+            assert_eq!(
+                error.to_string(),
+                "invalid environment, project or agent name"
+            );
             for command in [
                 ProfileCommand::Create {
                     name: name.to_owned(),
@@ -1036,10 +1061,16 @@ mod tests {
                 },
             ] {
                 let error = run(&store, command).unwrap_err();
-                assert_eq!(error.to_string(), "invalid profile name");
+                assert_eq!(
+                    error.to_string(),
+                    "invalid environment, project or agent name"
+                );
             }
             let error = diff(&store, name, "prod", true).unwrap_err();
-            assert_eq!(error.to_string(), "invalid profile name");
+            assert_eq!(
+                error.to_string(),
+                "invalid environment, project or agent name"
+            );
         }
         assert!(!root.exists());
 
@@ -1048,9 +1079,15 @@ mod tests {
         store.save_config(&config).unwrap();
         for name in ["bad name", "bad\nname"] {
             let error = diff(&store, "dev", name, true).unwrap_err();
-            assert_eq!(error.to_string(), "invalid profile name");
+            assert_eq!(
+                error.to_string(),
+                "invalid environment, project or agent name"
+            );
             let error = show(&store, name, false).unwrap_err();
-            assert_eq!(error.to_string(), "invalid profile name");
+            assert_eq!(
+                error.to_string(),
+                "invalid environment, project or agent name"
+            );
         }
     }
 
@@ -1067,7 +1104,11 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(error.to_string().contains("invalid profile name"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid environment, project or agent name")
+        );
         assert!(!root.exists());
 
         let error = run(

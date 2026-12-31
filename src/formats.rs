@@ -354,7 +354,11 @@ fn parse_json_with(contents: &str, path: &Path, case_insensitive: bool) -> Resul
         full.insert("variables".to_owned(), Value::Object(object));
         Value::Object(full)
     } else {
-        if object.contains_key("secrets") || object.contains_key("profiles") {
+        if object.contains_key("environments")
+            || object.contains_key("grants")
+            || object.contains_key("secrets")
+            || object.contains_key("profiles")
+        {
             return Err(invalid_json(
                 path,
                 "imports cannot include local secrets or profiles",
