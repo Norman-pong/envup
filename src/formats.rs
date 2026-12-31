@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(unix)]
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
@@ -35,6 +38,8 @@ impl Format {
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
+    #[arg(long, value_hint=clap::ValueHint::FilePath,help="Write to a new file instead of stdout")]
+    pub output: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "toml", help = "Output format")]
     pub format: Format,
     #[arg(long, conflicts_with = "keys_only", help = "Mask sensitive values")]
@@ -53,6 +58,12 @@ pub struct ImportArgs {
     pub path: PathBuf,
     #[arg(long, help = "Keep local entries absent from the imported file")]
     pub merge: bool,
+    #[arg(
+        long,
+        conflicts_with = "merge",
+        help = "Replace global ordinary variables, removing any absent keys"
+    )]
+    pub replace: bool,
     #[arg(long, requires = "merge", help = "Overwrite conflicts when merging")]
     pub force: bool,
     #[arg(long, help = "Preview the import without writing")]
@@ -65,6 +76,32 @@ enum ExportStyle {
     Full,
     Redacted,
     KeysOnly,
+}
+
+pub(crate) fn write_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let failed = || {
+        Error::coded(
+            "backup_failed",
+            "cannot write backup; use a new file in an existing directory",
+        )
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| failed())?;
+    tmp.write_all(data)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|_| failed())?;
+    tmp.persist_noclobber(path).map_err(|_| failed())?;
+    #[cfg(unix)]
+    File::open(dir).and_then(|d| d.sync_all()).map_err(|_| {
+        Error::coded(
+            "partial_failure",
+            "backup created; directory sync failed, verify the file",
+        )
+    })?;
+    Ok(())
 }
 
 pub(crate) fn export(store: &Store, args: ExportArgs) -> Result<Outcome> {
@@ -81,7 +118,12 @@ pub(crate) fn export(store: &Store, args: ExportArgs) -> Result<Outcome> {
     } else {
         ExportStyle::Full
     };
-    Ok(Outcome::plain(encode(&config, args.format, style)?))
+    let data = encode(&config, args.format, style)?;
+    if let Some(path) = args.output {
+        write_new_file(&path, data.as_bytes())?;
+        return Ok(Outcome::plain("Exported to a new file.\n".into()));
+    }
+    Ok(Outcome::plain(data))
 }
 
 pub(crate) fn template(name: &str) -> Result<Outcome> {
@@ -354,14 +396,10 @@ fn parse_json_with(contents: &str, path: &Path, case_insensitive: bool) -> Resul
         full.insert("variables".to_owned(), Value::Object(object));
         Value::Object(full)
     } else {
-        if object.contains_key("environments")
-            || object.contains_key("grants")
-            || object.contains_key("secrets")
-            || object.contains_key("profiles")
-        {
+        if object.contains_key("secrets") || object.contains_key("profiles") {
             return Err(invalid_json(
                 path,
-                "imports cannot include local secrets or profiles",
+                "imports cannot include credentials or legacy profiles",
             ));
         }
         Value::Object(object)
@@ -369,7 +407,7 @@ fn parse_json_with(contents: &str, path: &Path, case_insensitive: bool) -> Resul
     let config: Config = serde_json::from_value(value)
         .map_err(|_| invalid_json(path, "invalid field types or schema"))?;
     config
-        .validate()
+        .validate_portable()
         .map_err(|_| invalid_json(path, "invalid config schema or values"))?;
     if case_insensitive {
         let mut seen = BTreeSet::new();
@@ -917,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn export_excludes_secrets_and_profiles() {
+    fn full_documents_transfer_environments_without_secrets() {
         let config: Config = toml::from_str(
             "version = 1\n\n[variables]\nEDITOR = \"nvim\"\n\n[secrets.LOCAL_ONLY]\nsource = \"op://vault/item/field\"\n\n[profiles.dev]\n",
         )
@@ -927,7 +965,7 @@ mod tests {
             assert!(!output.contains("LOCAL_ONLY"), "{output}");
             assert!(!output.contains("vault"), "{output}");
             assert!(!output.contains("profiles"), "{output}");
-            assert!(!output.contains("dev"), "{output}");
+            assert_eq!(output.contains("dev"), format != Format::Dotenv, "{output}");
             assert!(output.contains("EDITOR"));
         }
     }
@@ -1038,6 +1076,7 @@ mod tests {
         let store = Store::new(Paths::from_root(directory.path().join("config")));
         store.save_config(&sample_config()).unwrap();
         let args = |format| ExportArgs {
+            output: None,
             format,
             redacted: false,
             keys_only: false,
@@ -1092,6 +1131,7 @@ mod tests {
         let error = export(
             &store,
             ExportArgs {
+                output: None,
                 format: Format::Json,
                 redacted: true,
                 keys_only: true,

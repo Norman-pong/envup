@@ -733,7 +733,7 @@ fn toml_export_and_import_work_through_the_real_cli() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["mode"], "replace");
+    assert_eq!(json["mode"], "merge");
     assert_eq!(json["added"], 3);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("example-token-value"));
     assert!(!target_config.exists());

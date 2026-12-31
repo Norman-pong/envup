@@ -166,7 +166,8 @@ fn profile_diff_and_preview_are_value_free() {
         .arg("export")
         .assert()
         .success()
-        .stdout(predicate::str::contains("fixture-").not());
+        .stdout(predicate::str::contains("fixture-dev"))
+        .stdout(predicate::str::contains("fixture-prod"));
 }
 
 #[test]

@@ -269,7 +269,7 @@ fn raw_exit_code(code: Option<i32>) -> i32 {
 }
 
 fn import_config(store: &Store, args: ImportArgs, format: Format) -> Result<Outcome> {
-    let mode = match (args.merge, args.force) {
+    let mode = match (!args.replace, args.force) {
         (false, false) => ConfigImportMode::Replace,
         (true, false) => ConfigImportMode::Merge,
         (true, true) => ConfigImportMode::MergeForce,
@@ -299,6 +299,7 @@ fn import_config(store: &Store, args: ImportArgs, format: Format) -> Result<Outc
                 "dry_run": true,
                 "ok": ok,
                 "added": preview.added,
+                "scopes_added":preview.scopes_added,
                 "changed": preview.changed,
                 "removed": preview.removed,
                 "unchanged": preview.unchanged,
@@ -319,8 +320,12 @@ fn import_config(store: &Store, args: ImportArgs, format: Format) -> Result<Outc
             ));
         }
         let message = format!(
-            "Would import {label} config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; no files changed.\n",
-            preview.added, preview.changed, preview.removed, preview.unchanged
+            "Would import {label} config ({mode_name}): {} added, {} changed, {} removed, {} unchanged, {} scopes added; no files changed.\n",
+            preview.added,
+            preview.changed,
+            preview.removed,
+            preview.unchanged,
+            preview.scopes_added
         );
         let outcome = Outcome::plain(message).with_diagnostics(diagnostics);
         return Ok(if ok {
@@ -339,6 +344,7 @@ fn import_config(store: &Store, args: ImportArgs, format: Format) -> Result<Outc
             "dry_run": false,
             "ok": true,
             "added": preview.added,
+            "scopes_added":preview.scopes_added,
             "changed": preview.changed,
             "removed": preview.removed,
             "unchanged": preview.unchanged,
@@ -346,8 +352,8 @@ fn import_config(store: &Store, args: ImportArgs, format: Format) -> Result<Outc
         return Ok(Outcome::plain(format!("{output}\n")));
     }
     Ok(Outcome::plain(format!(
-        "Imported {label} config ({mode_name}): {} added, {} changed, {} removed, {} unchanged; run envup sync to apply it.\n",
-        preview.added, preview.changed, preview.removed, preview.unchanged
+        "Imported {label} config ({mode_name}): {} added, {} changed, {} removed, {} unchanged, {} scopes added; run envup sync to apply it.\n",
+        preview.added, preview.changed, preview.removed, preview.unchanged, preview.scopes_added
     )))
 }
 

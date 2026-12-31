@@ -65,6 +65,7 @@ pub enum ConfigImportMode {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConfigImportPreview {
+    pub scopes_added: usize,
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
@@ -165,20 +166,55 @@ pub(crate) fn transfer(
     };
     let _lock = (!dry_run).then(|| store.lock()).transpose()?;
     let current = store.load_config()?;
-    let preview = config_import_plan(&current, &imported, mode, cfg!(windows));
+    let mut preview = config_import_plan(&current, &imported, mode, cfg!(windows));
+    let mut updated = apply_import_config(&current, &imported, mode, cfg!(windows));
+    for (scope, input) in &imported.profiles {
+        let name = crate::config::lookup(&current.profiles, scope).unwrap_or(scope);
+        let layer = updated.profiles.entry(name.to_owned()).or_default();
+        if !current.profiles.contains_key(name) {
+            preview.scopes_added += 1;
+        }
+        for (key, value) in &input.variables {
+            let existing = crate::config::lookup(&layer.variables, key)
+                .unwrap_or(key)
+                .to_owned();
+            if crate::config::lookup(&current.secrets, key).is_some()
+                || crate::config::lookup(&layer.secrets, key).is_some()
+            {
+                preview.conflicts.push(format!("{name}/{key}"));
+                continue;
+            }
+            match layer.variables.get(&existing) {
+                None => preview.added += 1,
+                Some(old) if old == value => preview.unchanged += 1,
+                Some(_) if mode == ConfigImportMode::MergeForce => preview.changed += 1,
+                Some(_) => {
+                    preview.conflicts.push(format!("{name}/{key}"));
+                    continue;
+                }
+            }
+            layer.variables.insert(existing, value.clone());
+        }
+    }
+    if preview.conflicts.is_empty() {
+        updated.validate()?;
+    }
     if dry_run {
         return Ok(preview);
     }
     if let Some(key) = preview.conflicts.first() {
         return Err(import_conflict_error(&current, key, cfg!(windows)));
     }
-    let updated = apply_import_config(&current, &imported, mode, cfg!(windows));
     store.save_config(&updated)?;
     Ok(preview)
 }
 
 fn import_conflict_error(current: &Config, key: &str, case_insensitive: bool) -> Error {
-    if secret_alias_exists(current, key, case_insensitive) {
+    if secret_alias_exists(
+        current,
+        key.rsplit('/').next().unwrap_or(key),
+        case_insensitive,
+    ) {
         return Error::coded(
             "import_conflict",
             format!(
@@ -217,16 +253,19 @@ fn parse_config_file(path: &Path) -> Result<Config> {
             ),
         )
     })?;
-    if !config.grants.is_empty() || !config.secrets.is_empty() || !config.profiles.is_empty() {
+    if !config.secrets.is_empty()
+        || !config.grants.is_empty()
+        || config.profiles.values().any(|p| !p.secrets.is_empty())
+    {
         return Err(Error::coded(
             "invalid_import_config",
             format!(
-                "invalid TOML config {}: imports cannot include local secrets or profiles",
+                "invalid TOML config {}: imports cannot include credentials, bindings or grants",
                 path.display()
             ),
         ));
     }
-    config.validate().map_err(|error| {
+    config.validate_portable().map_err(|error| {
         Error::coded(
             "invalid_import_config",
             format!("invalid TOML config {}: {error}", path.display()),

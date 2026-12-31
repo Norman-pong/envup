@@ -178,8 +178,38 @@ impl Config {
             variables: self.variables.clone(),
             notes: self.notes.clone(),
             sensitive: self.sensitive.clone(),
+            profiles: self
+                .profiles
+                .iter()
+                .map(|(name, p)| {
+                    (
+                        name.clone(),
+                        Profile {
+                            variables: p.variables.clone(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn validate_portable(&self) -> Result<()> {
+        if !self.grants.is_empty()
+            || !self.secrets.is_empty()
+            || self
+                .profiles
+                .values()
+                .any(|profile| !profile.secrets.is_empty())
+        {
+            return Err(Error::coded(
+                "invalid_import_config",
+                "plain imports cannot carry credentials, bindings or grants",
+            ));
+        }
+        self.validate()
+            .map_err(|_| Error::coded("invalid_import_config", "invalid portable configuration"))
     }
 
     pub fn validate(&self) -> Result<()> {

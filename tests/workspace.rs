@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::fs;
 use std::path::Path;
 
@@ -31,6 +29,180 @@ fn run(root: &Path, args: &[&str]) -> String {
     .unwrap()
 }
 
+#[test]
+fn scoped_variables_plain_migration_and_conflicts_are_isolated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("source");
+    for args in [
+        &["set", "LOG_LEVEL", "debug", "--env", "dev"][..],
+        &[
+            "set",
+            "LOG_LEVEL",
+            "trace",
+            "--env",
+            "dev",
+            "--project",
+            "A",
+        ],
+        &[
+            "set",
+            "LABEL",
+            "fiction-多行\nnext",
+            "--env",
+            "dev",
+            "--project",
+            "A",
+        ],
+        &["env", "create", "prod"],
+        &[
+            "secret",
+            "link",
+            "LOCAL_KEY",
+            "op://fiction-vault/item/field",
+            "--env",
+            "dev",
+        ],
+        &["env", "bind", "dev/A", "API_KEY", "LOCAL_KEY"],
+        &[
+            "grant",
+            "LOCAL_KEY",
+            "--env",
+            "dev",
+            "--project",
+            "A",
+            "--agent",
+            "agent-x",
+        ],
+    ] {
+        run(&root, args);
+    }
+    let before = fs::read(root.join("config.toml")).unwrap();
+    cli(&root, &["env", "bind", "prod/A", "KEY", "LOCAL_KEY"])
+        .assert()
+        .failure();
+    assert_eq!(fs::read(root.join("config.toml")).unwrap(), before);
+    cli(&root, &["check", "LOG_LEVEL", "--env", "dev/A"])
+        .env("PATH", tmp.path())
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("LOG_LEVEL\tconfigured"))
+        .stdout(predicate::str::contains("LOCAL_KEY\tunsupported"));
+    let selected = ["get", "LOG_LEVEL", "--env", "dev", "--project", "A"];
+    assert_eq!(run(&root, &selected), "trace\n");
+    assert!(!root.join("state.toml").exists());
+    for format in ["toml", "json"] {
+        let doc = run(&root, &["export", "--format", format]);
+        for excluded in [
+            "op://",
+            "LOCAL_KEY",
+            "API_KEY",
+            "agent-x",
+            "grants",
+            "audit",
+            "native:",
+        ] {
+            assert!(!doc.contains(excluded));
+        }
+        let file = tmp.path().join(format!("portable.{format}"));
+        let output = [
+            "export",
+            "--format",
+            format,
+            "--output",
+            file.to_str().unwrap(),
+        ];
+        run(&root, &output);
+        assert_eq!(fs::read_to_string(&file).unwrap(), doc);
+        cli(&root, &output).arg("--keys-only").assert().failure();
+        assert_eq!(fs::read_to_string(&file).unwrap(), doc);
+        let target = tmp.path().join(format);
+        let args = ["import", format, file.to_str().unwrap()];
+        let preview = cli(&target, &args)
+            .args(["--dry-run", "--json"])
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&preview.get_output().stdout).unwrap();
+        assert_eq!(json["scopes_added"], 3);
+        assert!(!target.exists());
+        run(&target, &args);
+        assert_eq!(run(&target, &selected), "trace\n");
+        assert!(run(&target, &["env", "list"]).contains("prod"));
+        assert_eq!(
+            run(
+                &target,
+                &["get", "LABEL", "--env", "dev", "--project", "A", "--reveal"]
+            ),
+            "fiction-多行\nnext"
+        );
+        run(
+            &target,
+            &["unset", "LOG_LEVEL", "--env", "dev", "--project", "A"],
+        );
+        assert_eq!(run(&target, &selected), "debug\n");
+        run(&target, &["check", "LOG_LEVEL", "--env", "dev/A"]);
+        run(&target, &["set", "LOG_LEVEL", "local", "--env", "dev"]);
+        let before = fs::read(target.join("config.toml")).unwrap();
+        for dry in [true, false] {
+            let mut cmd = cli(&target, &args);
+            if dry {
+                cmd.arg("--dry-run");
+            }
+            cmd.assert()
+                .failure()
+                .stderr(predicate::str::contains("dev/LOG_LEVEL"));
+            assert_eq!(fs::read(target.join("config.toml")).unwrap(), before);
+        }
+        cli(&target, &args)
+            .args(["--merge", "--force"])
+            .assert()
+            .success();
+        assert_eq!(run(&target, &selected), "trace\n");
+        assert!(!target.join("state.toml").exists());
+        let log = fs::read_to_string(target.join("audit.jsonl")).unwrap();
+        for expected in ["get", "set", "unset", "import_conflict"] {
+            assert!(log.contains(expected));
+        }
+        assert!(!log.contains("fiction-") && !log.contains("trace"));
+    }
+}
+
+#[test]
+fn plaintext_import_cannot_install_grants_or_secret_mappings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("target");
+    run(
+        &root,
+        &["secret", "link", "LOCAL", "op://fiction-vault/item/field"],
+    );
+    let file = tmp.path().join("import.toml");
+    let before = fs::read(root.join("config.toml")).unwrap();
+    for bad in [
+        r#"[environments.dev.secrets]
+KEY="LOCAL""#,
+        r#"[[grants]]
+env="dev"
+project="A"
+resource="LOCAL"
+agent="a""#,
+        r#"[environments.dev.variables]
+LOCAL="fiction-plaintext""#,
+    ] {
+        fs::write(&file, format!("version=1\n{bad}\n")).unwrap();
+        for dry in [true, false] {
+            let mut cmd = cli(&root, &["import", "toml", "--merge", "--force"]);
+            cmd.arg(&file);
+            if dry {
+                cmd.arg("--dry-run");
+            }
+            cmd.assert()
+                .failure()
+                .stderr(predicate::str::contains("fiction-plaintext").not());
+            assert_eq!(fs::read(root.join("config.toml")).unwrap(), before);
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn declared_agents_receive_only_requested_resources_and_revocation_is_independent() {
     use std::os::unix::fs::PermissionsExt;
