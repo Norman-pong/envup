@@ -17,6 +17,8 @@ Use `envup status --json` for an overview or `envup status KEY --json` across sc
 
 ## Choose the scope
 
+Launch applications normally to inherit already authorized session shares. Use `exec` for explicit delivery. It filters unselected registered credential names, including shared ones. Preview `filtered_shared` in parent-inheriting mode. Clean and project runs start empty. Never pass a registered credential through `--keep`.
+
 - **One command:** `envup exec --prompt API_TOKEN -- program` lets the user type a private value in a hidden terminal prompt. For plain overrides use `--set MODE=dev`. Use `--clean --keep PATH --only EDITOR` to limit inheritance and select ordinary keys. `--dry-run --json` previews targets without prompting or launching.
 - **Reusable credential:** Have the user run `envup secret set API_TOKEN --confirm` interactively, or use `--stdin` with an authorized protected pipe. Never put the value in chat, arguments, notes, `--set`, or plaintext exports. If the system store is unavailable, stop. Ordinary `set --stdin` persists plaintext.
 - **Trusted consumer:** For a local operator, `envup exec --secret TOKEN=API_TOKEN -- program` maps a registered name. In an agent context include the scope and agent flags below. `envup exec --stdin-from API_TOKEN -- program` supplies exact bytes. Plain `exec` reads no credentials. `--env dev` selects scoped ordinary values and starts with a clean environment. Select credentials individually. The child can log or forward what it receives.

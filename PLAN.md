@@ -80,7 +80,7 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 | `envup secret list` / `envup secret status [KEY]` | 离线列表或可用性查询，可用 `--json`；显示名称、类型、可用环境、策略、提供方、状态、日期和清理提示 |
 | `envup secret migrate KEY [--dry-run]` | 将普通变量迁移到系统凭据库，核对后清理明文与会话 |
 | `envup secret unset KEY` / `envup secret cleanup` | 删除本地凭据或解除外部引用；重试未完成的凭据清理 |
-| `envup exec [OPTIONS] -- COMMAND [ARGS...]` | 按本次请求构建子进程环境，可选择普通变量、环境、项目、私密映射和 stdin 来源 |
+| `envup exec [OPTIONS] -- COMMAND [ARGS...]` | 高级入口，一次性向指定子进程交付资源或使用项目授权。已共享资源供正常启动的应用继承，无需包装启动命令 |
 | `envup env create/list/show/set/bind/unset/delete` | 管理显式选择的普通值与私密别名映射，不自动按目录切换 |
 | `envup diff LEFT RIGHT [--json]` | 比较两组目标，只显示名称、不同或缺失侧 |
 | `envup check [KEYS...] [--secret KEY] [--env ENV/PROJECT] [--json]` | 检查配置依赖与凭据元数据；缺失、过期或未确认时退出 3 |
@@ -113,7 +113,7 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 - 直接调用二进制无法修改父 shell。没有 shell 包装时，其余目标仍执行，并明确提示当前 shell 未更新。
 - `list` 默认表格只展示脱敏目标值和用户备注；正常时不重复显示所有目标的 `ok`，存在异常或指定 `--issues` 时展开 `SHELL`、`SESSION` 和同步诊断。`--json` 始终包含完整状态并使用带版本的 schema，`--fail-on-issues` 发现问题时返回 3。
 - `get` 只读取权威配置；空值与缺失严格区分，默认脱敏，`--reveal` 不附加换行且必须显式指定。
-- `exec` 默认继承父环境，应用全局普通值，移除陈旧受管键和同名私密键。`--clean` 或 `--env` 从空环境开始，可用 `--keep` 指定保留的继承值。`--only` 选择全局普通值，环境、项目与 `--set` 依次覆盖。`--require` 检查最终目标名称。
+- `exec` 继承父环境时应用全局普通值，移除陈旧受管键和所有未选中的已注册凭据名，包含会话共享键。显式选密重新从凭据库取值。预览用 `inherit_registered_credentials=false` 标明规则，`filtered_shared` 只列继承模式下将过滤的共享名。`--clean` 或 `--env` 从空环境开始，可用 `--keep` 指定保留的继承值，不能保留凭据名。`--only` 选择全局普通值，环境、项目与 `--set` 依次覆盖。`--require` 检查最终目标名称。
 - 只有 `--secret [TARGET=]SOURCE`、`--stdin-from SOURCE` 和 `--use TARGET` 会为子进程取凭据；同一来源只取一次。`--prompt TARGET` 隐藏输入且不保存。目标冲突、缺失、过期或取值失败时不启动子进程。`--dry-run [--json]` 不取值、不提示、不启动。命令参数按操作系统参数传递，保留子进程退出状态。
 - `get --json`、`status --json`、`list --json` 和导入 dry-run JSON 提供稳定机器错误码，警告进入结构化 `warnings`，不混入表格。
 - `status` 的 schema 1 以 `key` 和 `scope` 标识定义，`config` 表示注册情况，`storage` 表示存储，`delivery` 区分全局、私有、共享、按需和未管理。`process` 和 `session` 分别观察当前进程和平台会话，私有键无副本为 `cleared`，按需定义为 `n/a`。`pending` 仅比较会话目标和受管记录，凭据待清理单列 `credential_cleanup_pending`。

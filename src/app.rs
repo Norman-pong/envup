@@ -211,6 +211,12 @@ fn get(
         if !json
             && let Some(name) = crate::config::lookup_for_platform(&config.secrets, key, case_insensitive)
         {
+            if config.shares.contains_key(name) {
+                return Error::coded(
+                    "key_not_found",
+                    format!("{name} is a session-shared credential. Check `envup status {name}`."),
+                );
+            }
             return Error::coded(
                 "key_not_found",
                 format!("{name} is private. Check `envup secret status {name}` or use `envup exec --secret {name} -- program`."),

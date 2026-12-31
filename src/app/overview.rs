@@ -221,7 +221,7 @@ pub(super) fn snapshot(
         }
         if variables.iter().any(|row| row.shared.is_some()) {
             output.push_str(
-                "Shared values marked present were observed, without checking the store.\n",
+                "Shared values marked present were observed, without checking the store.\nStart apps normally. In `envup exec`, select credentials explicitly.\n",
             );
         }
         if variables.iter().any(|row| row.delivery == "private") {

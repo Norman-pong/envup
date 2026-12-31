@@ -2,6 +2,12 @@
 
 当前为未发布候选版。架构、版本边界及历史发布证据见 [PLAN.md](../PLAN.md)。完整选项见 [README.md](../README.md)。以下示例使用虚构名称，实际执行 `secret set` 会写入当前用户的系统凭据库。自动化使用隔离后端。
 
+## 日常使用
+
+先用 `envup status` 看无值总览。用 `envup status API_TOKEN --json` 按名称查询时，按 `key` 和 `scope` 查看同名资源的不同定义。私有凭据注册后显示 `present`，进程和会话中无同名副本显示 `cleared`。实际凭据可用性另用 `envup secret status API_TOKEN` 核对。
+
+已完成共享时，直接打开桌面程序或执行原命令。高级入口 `envup exec` 只向子进程交付显式选中的凭据，包含已共享的键。用 `envup exec --dry-run --json -- program` 查看会过滤的共享名。项目模式从空环境开始，Agent 使用映射仍需对应项目授权。
+
 ## 两个项目共用一个测试账号
 
 目标是在 `dev` 维护一条测试登录记录。项目 A 和 B 复用账号，分别以自己的 Token 运行测试。人类依然可以直接使用 `set/get/unset/list/sync` 管理全局变量。
@@ -56,7 +62,7 @@ envup exec --env dev --project A --agent alice --use API_KEY --dry-run --json --
 
 ## 多个程序需要使用相同凭据
 
-默认选择 `exec --secret`。仅当用户明确接受同会话其他软件也能读取时，预览 `envup secret share API_TOKEN --dry-run`，在集成终端运行 `envup secret share API_TOKEN` 并按提示输入键名。系统库保管原件。共享期间 macOS 命令参数短暂可见，Linux 用户管理器可查询，Windows 在额外确认后写入持久明文注册表。检查 `envup status API_TOKEN` 和新启动的实际消费者。长驻后台进程需要独立重启，重新打开客户端可能复用旧服务。
+仅当用户明确接受同会话其他软件也能读取时，预览 `envup secret share API_TOKEN --dry-run`，在集成终端运行 `envup secret share API_TOKEN` 并按提示输入键名。系统库保管原件。共享期间 macOS 命令参数短暂可见，Linux 用户管理器可查询，Windows 在额外确认后写入持久明文注册表。检查 `envup status API_TOKEN` 和新启动的实际消费者。长驻后台进程需要独立重启，重新打开客户端可能复用旧服务。
 
 `envup secret unshare API_TOKEN` 保留凭据并清除会话，已有进程仍可能持有旧值。轮换会更新共享值。清理失败先检查 `envup status API_TOKEN --json`，用 `sync` 重试。共享许可不迁移，已共享的目标凭据要先撤回共享才能替换。
 

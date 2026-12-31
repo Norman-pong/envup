@@ -125,7 +125,6 @@ envup set EMPTY ""
 envup get EDITOR
 envup status
 envup status EDITOR --json
-envup exec -- python script.py
 envup list
 envup list --issues --fail-on-issues
 envup version
@@ -149,21 +148,17 @@ In schema 1, match rows in `variables` by `key` and `scope` together. A null sco
 
 ### Private credentials
 
-`set`, `set --stdin`, and `set --env dev` store **plaintext**. `[sensitive]` controls display only. Use the following commands for a reusable credential, replacing `program` with a trusted executable:
+`set`, `set --stdin`, and `set --env dev` store **plaintext**. `[sensitive]` controls display only. Store a reusable private credential with the following commands.
 
 ```sh
 envup secret set API_TOKEN --confirm --rotate-after 90
 envup secret list
 envup secret status API_TOKEN
-envup exec --secret API_TOKEN -- program
-envup exec --secret TOKEN=API_TOKEN -- program
-envup exec --stdin-from API_TOKEN -- program
-envup exec --prompt ONE_TIME_TOKEN -- program
 ```
 
 `secret set` hides terminal input. `envup secret set API_TOKEN --generate` stores a random 24-character value without printing it. This also works for a login with `--username`. `--confirm` asks twice. For a protected pipe use `secret set API_TOKEN --stdin` alone; it removes one final LF or CRLF. Never put the value in an argument, a note, a reference, or shell history. Private values must be nonempty UTF-8 without NUL.
 
-New credentials stay private by default. Rotating an explicitly shared credential also updates the session. `get --reveal` only works for ordinary variables. Use `exec --secret API_TOKEN` to give a trusted program the `API_TOKEN` environment variable, or `--secret TOKEN=API_TOKEN` if it expects `TOKEN`.
+New credentials stay private by default. Rotating an explicitly shared credential also updates the session. `get --reveal` only works for ordinary variables.
 
 Read `STATUS` and `REMINDER` separately:
 
@@ -207,9 +202,23 @@ In an integrated terminal, confirm by retyping **the key name**. Only unrestrict
 | Linux | The systemd user manager exposes shared values to environment queries. The user service restores them at manager startup. Shared values stay out of `environment.d` and the service file. |
 | Windows | A second confirmation requires typing `REGISTRY`. This creates a **persistent plaintext copy** in `HKCU\Environment`, including across sign-outs. A broadcast cannot force applications to refresh. |
 
-The integrated shell, sync and login restore may read expressly shared credentials. Unlock the system store and run `envup sync` if recovery fails. `present` in status means observed, without comparing against the credential store. Sync verifies the session by reading it back. Ordinary `envup exec` still removes inherited credential names unless selected. An application launched directly may inherit the shared values.
+The integrated shell, sync and login restore may read expressly shared credentials. Unlock the system store and run `envup sync` if recovery fails. `present` in status means observed, without comparing against the credential store. Sync verifies the session by reading it back. Start applications normally after sharing. A new CLI or desktop application can inherit the value from an updated parent or session.
 
 Rotate with `envup secret set API_TOKEN --confirm`. Withdraw sharing with `envup secret unshare API_TOKEN` to retain the credential, or delete it with `envup secret unset API_TOKEN`. Restart existing consumers, including background services. Closing a client window may leave its server running. Revoke old tokens at the provider if necessary. Sharing permissions stay local. Unshare before replacing a shared entry from a backup.
+
+### Advanced use for a single command
+
+Use `envup exec` for an explicit handoff to a trusted program or a project. Even when the parent has `API_TOKEN` through session sharing, `envup exec -- program` filters that registered name. Selecting it explicitly fetches the credential from its store. Other unregistered environment variables can still be inherited.
+
+```sh
+envup exec --dry-run --json -- program
+envup exec --secret API_TOKEN -- program
+envup exec --secret TOKEN=API_TOKEN -- program
+envup exec --stdin-from API_TOKEN -- program
+envup exec --prompt ONE_TIME_TOKEN -- program
+```
+
+The preview reports `inherit_registered_credentials: false`. In parent-inheriting mode, `filtered_shared` lists the shared names that would be removed if present. With a renamed target, the original name remains filtered. Clean and project previews omit unrelated credential names. `--keep` cannot bypass this rule. These guarantees apply to the initial child environment. A program can still read the user session independently.
 
 ### Shared environments and projects
 

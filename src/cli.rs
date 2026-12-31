@@ -22,7 +22,7 @@ use crate::shell::{self, ShellKind, ShellSnapshot};
     version,
     about = "Manage local environments and credentials for people and agents",
     arg_required_else_help = true,
-    after_help = "Typical workflow:\n  envup setup\n  envup set EDITOR nvim\n  envup list\n  envup sync"
+    after_help = "Typical workflow:\n  envup setup\n  envup set EDITOR nvim\n  envup status\n  envup list\n  envup sync"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -96,21 +96,29 @@ pub enum Command {
         json: bool,
     },
     #[command(
-        about = "Run a command with the managed environment",
-        after_help = "Example: envup exec -- python script.py"
+        about = "Run one command with explicit credentials or project settings (advanced)",
+        after_help = "Start applications normally to use session-shared variables.
+exec filters registered credential names, including session-shared keys.
+Select each credential explicitly. --clean and --env start with an empty environment.
+--keep cannot inherit credential names. Agent selection requires matching project grants.
+
+  envup exec --secret API_TOKEN -- program
+  envup exec --env dev --project app --agent alice --use TOKEN --dry-run -- program"
     )]
     Exec(crate::exec::ExecArgs),
     #[command(
-        about = "Manage private variables for selected commands",
+        about = "Manage private credentials and optional user session sharing",
         arg_required_else_help = true,
         after_help = "Secrets are private by default. Only explicitly shared values enter the user session.
 Review with `envup secret share KEY --dry-run`. Use `envup secret unshare KEY` to withdraw.
 Sharing lets other applications and agents read a value without grants. Windows persists a plaintext registry copy.
 `get --reveal` only reads ordinary variables.
 
-Save, check, then run a trusted program:
+Save and check a credential:
   envup secret set API_TOKEN --confirm
   envup secret status API_TOKEN
+
+After sharing, start applications normally. To select a key for one command:
   envup exec --secret API_TOKEN -- program
 
 Use a different variable name or pass the value on stdin:

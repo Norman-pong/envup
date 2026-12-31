@@ -427,3 +427,111 @@ exit 17"#;
     assert_eq!(fs::read_to_string(&calls).unwrap(), "xx");
     assert!(!started.exists());
 }
+
+#[test]
+fn exec_filters_shared_names_even_when_a_project_or_agent_is_selected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let text = r#"version=1
+[secrets.ENVUP_SHARED_DEMO]
+source='native:11111111111111111111111111111111'
+[secrets.ENVUP_PRIVATE_DEMO]
+source='native:22222222222222222222222222222222'
+[environments.dev]
+[environments."dev/app".secrets]
+TOKEN='ENVUP_SHARED_DEMO'
+"#;
+    let mut config: envup::config::Config = toml::from_str(text).unwrap();
+    config.shares.insert(
+        "ENVUP_SHARED_DEMO".into(),
+        envup::config::ShareTarget::local(),
+    );
+    fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+    let run = |flags: &[&str]| {
+        let mut cmd = envup(root);
+        cmd.env("ENVUP_SHARED_DEMO", "fiction-shared")
+            .env("ENVUP_PRIVATE_DEMO", "fiction-private")
+            .arg("exec")
+            .args(flags);
+        cmd
+    };
+    let preview = |flags: &[&str]| {
+        let result = run(flags)
+            .args(["--dry-run", "--json", "--", "demo"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("fiction-").not())
+            .stdout(predicate::str::contains("ENVUP_PRIVATE_DEMO").not());
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
+    let project = ["--env", "dev", "--project", "app", "--agent", "alice"];
+    let ordinary = preview(&[]);
+    assert_eq!(ordinary["inherit_registered_credentials"], false);
+    assert_eq!(
+        ordinary["filtered_shared"],
+        serde_json::json!(["ENVUP_SHARED_DEMO"])
+    );
+    assert_eq!(
+        preview(&["--secret", "ENVUP_SHARED_DEMO"])["filtered_shared"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        preview(&["--secret", "TOKEN=ENVUP_SHARED_DEMO"])["filtered_shared"],
+        ordinary["filtered_shared"]
+    );
+    let scoped = preview(&project);
+    assert_eq!(scoped["clean"], true);
+    assert_eq!(scoped["inherit_registered_credentials"], false);
+    assert!(!scoped.to_string().contains("ENVUP_SHARED_DEMO"));
+    run(&[])
+        .args(["--dry-run", "--", "demo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("filter ENVUP_SHARED_DEMO"))
+        .stdout(predicate::str::contains("fiction-").not());
+    run(&project)
+        .args(["--use", "TOKEN", "--dry-run", "--", "demo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("denied"));
+    run(&["--clean", "--keep", "ENVUP_SHARED_DEMO"])
+        .args(["--dry-run", "--", "demo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot inherit"));
+    run(&["--require", "ENVUP_SHARED_DEMO"])
+        .args(["--dry-run", "--", "demo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--secret"));
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    for flags in [&[][..], &["--clean"], &project] {
+        let mut cmd = run(flags);
+        #[cfg(unix)]
+        cmd.args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"test -z "${ENVUP_SHARED_DEMO+x}${ENVUP_PRIVATE_DEMO+x}""#,
+        ]);
+        #[cfg(windows)]
+        cmd.arg("--")
+            .arg(std::env::var_os("ComSpec").unwrap())
+            .args([
+                "/d",
+                "/c",
+                "if defined ENVUP_SHARED_DEMO exit /b 6 & if defined ENVUP_PRIVATE_DEMO exit /b 7",
+            ]);
+        cmd.assert().success().stdout("").stderr("");
+    }
+    envup(root)
+        .args(["get", "ENVUP_SHARED_DEMO"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("session-shared"));
+    assert!(
+        !fs::read_to_string(root.join("audit.jsonl"))
+            .unwrap()
+            .contains("fiction-")
+    );
+}

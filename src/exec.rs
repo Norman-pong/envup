@@ -163,6 +163,7 @@ struct Plan {
     keep: BTreeMap<String, String>,
     removals: BTreeMap<String, String>,
     secret_aliases: BTreeSet<String>,
+    filtered_shared: Vec<String>,
     parent: BTreeMap<String, OsString>,
     stdin_from: Option<String>,
     required: Vec<String>,
@@ -571,7 +572,17 @@ fn build_plan(
     present.extend(ordinary.keys().cloned());
     present.extend(private.keys().cloned());
     for key in &parsed.require {
-        if !present.contains(&key_id(key, case_insensitive)) {
+        let id = key_id(key, case_insensitive);
+        if !present.contains(&id) {
+            if !parsed.clean
+                && crate::config::lookup_for_platform(&config.shares, key, case_insensitive)
+                    .is_some()
+            {
+                return Err(Error::coded(
+                    "missing_required",
+                    format!("{key} is session-shared. For exec, select it with --secret {key}"),
+                ));
+            }
             return Err(Error::coded(
                 "missing_required",
                 format!("required environment variable {key} is missing"),
@@ -579,6 +590,12 @@ fn build_plan(
         }
     }
 
+    let filtered_shared = config
+        .shares
+        .keys()
+        .filter(|key| removals.contains_key(&key_id(key, case_insensitive)))
+        .cloned()
+        .collect();
     Ok(Plan {
         command: parsed.command.clone(),
         clean: parsed.clean,
@@ -589,6 +606,7 @@ fn build_plan(
         keep,
         removals,
         secret_aliases,
+        filtered_shared,
         parent,
         stdin_from: parsed.stdin_from.clone(),
         required: parsed.require.clone(),
@@ -792,6 +810,10 @@ fn render_dry_run(plan: &Plan, json: bool) -> String {
             output.push_str(&format!("  keep {keep} (not present)\n"));
         }
     }
+    output.push_str("Registered credentials require explicit selection, including shared keys.\n");
+    for key in &plan.filtered_shared {
+        output.push_str(&format!("  filter {key} (session-shared, if inherited)\n"));
+    }
     for key in visible_removals(plan) {
         output.push_str(&format!("  remove {key}\n"));
     }
@@ -882,6 +904,8 @@ fn render_json(plan: &Plan) -> String {
         "dry_run": true,
         "ok": true,
         "clean": plan.clean,
+        "inherit_registered_credentials": false,
+        "filtered_shared": plan.filtered_shared,
         "scope": plan.profile, "declared_agent":plan.agent,
         "program": display_os(&plan.command[0]),
         "environment": environment,
