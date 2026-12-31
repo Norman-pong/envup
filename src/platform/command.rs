@@ -17,8 +17,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut child = Command::new(program)
-        .args(args)
+    run_command(Command::new(program).args(args), program, action)
+}
+
+pub(super) fn run_command(
+    command: &mut Command,
+    program: &str,
+    action: &str,
+) -> Result<CommandOutput> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

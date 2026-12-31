@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::command::{ensure_success, run_output, utf8_stdout};
+use super::command::{ensure_success, run_command, run_output, utf8_stdout};
+use super::session_unit::Unit;
 use crate::config::{Config, Paths, write_derived};
 use crate::error::{Error, Result};
 use crate::platform::Platform;
@@ -13,7 +14,8 @@ impl Platform for Linux {
         "systemd"
     }
 
-    fn preflight(&self, _paths: &Paths) -> Result<()> {
+    fn preflight(&self, paths: &Paths) -> Result<()> {
+        Unit::new(paths)?.validate()?;
         let output = run_output(
             "systemctl",
             ["--user", "show-environment"],
@@ -51,6 +53,15 @@ impl Platform for Linux {
         ensure_success(&output, "systemctl", "set environment")
     }
 
+    fn share(&self, key: &str, value: &str) -> Result<()> {
+        let mut command = std::process::Command::new("/usr/bin/systemctl");
+        command
+            .args(["--user", "import-environment", key])
+            .env(key, value);
+        let output = run_command(&mut command, "systemctl", "import shared value")?;
+        ensure_success(&output, "systemctl", "import shared value")
+    }
+
     fn unset(&self, key: &str) -> Result<()> {
         let output = run_output(
             "systemctl",
@@ -64,11 +75,12 @@ impl Platform for Linux {
         }
     }
 
-    fn validate_uninstall(&self, _paths: &Paths) -> Result<()> {
-        Ok(())
+    fn validate_uninstall(&self, paths: &Paths) -> Result<()> {
+        Unit::new(paths)?.validate()
     }
 
     fn uninstall(&self, paths: &Paths) -> Result<()> {
+        Unit::new(paths)?.apply(None)?;
         let path = paths.environment_file();
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -88,7 +100,7 @@ impl Platform for Linux {
         &self,
         config: &Config,
         paths: &Paths,
-        _executable: &Path,
+        executable: &Path,
         recovering: bool,
     ) -> Result<()> {
         let changed = write_derived(
@@ -96,7 +108,9 @@ impl Platform for Linux {
             render_environment(config).as_bytes(),
             0o600,
         )?;
-        if changed || recovering {
+        let service_changed =
+            Unit::new(paths)?.apply((!config.shares.is_empty()).then_some(executable))?;
+        if changed || service_changed || recovering {
             let output = run_output("systemctl", ["--user", "daemon-reload"], "reload generator")?;
             ensure_success(&output, "systemctl", "reload generator")?;
         }
@@ -107,8 +121,13 @@ impl Platform for Linux {
         &self,
         config: &Config,
         paths: &Paths,
-        _executable: &Path,
+        executable: &Path,
     ) -> Result<Option<String>> {
+        if !Unit::new(paths)?.matches((!config.shares.is_empty()).then_some(executable))? {
+            return Ok(Some(
+                "systemd user session service differs from config".into(),
+            ));
+        }
         let expected = render_environment(config);
         match std::fs::read_to_string(paths.environment_file()) {
             Ok(actual) if actual == expected => Ok(None),

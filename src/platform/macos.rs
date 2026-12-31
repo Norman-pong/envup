@@ -122,6 +122,15 @@ impl Platform for MacOS {
         ensure_success(&output, "launchctl", "set environment")
     }
 
+    fn share(&self, key: &str, value: &str) -> Result<()> {
+        let output = run_output(
+            "/bin/launchctl",
+            ["setenv", key, value],
+            "share environment",
+        )?;
+        ensure_success(&output, "launchctl", "share environment")
+    }
+
     fn unset(&self, key: &str) -> Result<()> {
         let output = run_output("launchctl", ["unsetenv", key], "unset environment")?;
         if output.status.success() || output.status.code() == Some(1) {

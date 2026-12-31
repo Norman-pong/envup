@@ -12,6 +12,8 @@ mod command;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+mod session_unit;
 #[cfg(windows)]
 mod windows;
 
