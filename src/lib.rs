@@ -15,3 +15,4 @@ pub mod scope;
 pub mod secret;
 mod setup;
 pub mod shell;
+pub mod transfer;

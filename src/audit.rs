@@ -110,6 +110,8 @@ pub(crate) fn request(cmd: &Command) -> Option<Request> {
                 "secret.migrate"
             }
             SecretCommand::Cleanup => "secret.cleanup",
+            SecretCommand::Export(_) => "secret.export",
+            SecretCommand::Import(args) if !args.dry_run => "secret.import",
             _ => return None,
         },
         Command::Profile { command } => {

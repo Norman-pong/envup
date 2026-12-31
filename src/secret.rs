@@ -64,6 +64,10 @@ pub enum SecretCommand {
     Get(ReadArgs),
     #[command(about = "Copy a private value after confirmation (clipboard may retain it)")]
     Copy(ReadArgs),
+    #[command(about = "Write an encrypted local backup without overwriting an existing file")]
+    Export(crate::transfer::BackupArgs),
+    #[command(about = "Inspect or restore an encrypted local backup")]
+    Import(crate::transfer::RestoreArgs),
     #[command(about = "Register a read-only op:// or bw:// reference")]
     Link {
         key: String,
@@ -110,7 +114,9 @@ impl SecretCommand {
     pub(crate) fn json_output(&self) -> bool {
         matches!(
             self,
-            Self::List { json: true } | Self::Status { json: true, .. }
+            Self::List { json: true }
+                | Self::Status { json: true, .. }
+                | Self::Import(crate::transfer::RestoreArgs { json: true, .. })
         )
     }
 }
@@ -411,6 +417,8 @@ pub(crate) fn run(
         Status { key, json } => inspect(store, key, json, Some(backend)),
         Get(args) => read(store, backend, args, false),
         Copy(args) => read(store, backend, args, true),
+        Export(args) => crate::transfer::export(store, backend, args),
+        Import(args) => crate::transfer::import(store, backend, args),
         Set {
             key,
             username,
