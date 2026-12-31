@@ -989,11 +989,13 @@ fn executable() -> Result<std::path::PathBuf> {
         .map_err(|error| Error::Message(format!("cannot locate envup executable: {error}")))
 }
 
+mod overview;
+
+#[derive(serde::Serialize)]
 struct StatusEntry {
-    key: String,
-    config_present: bool,
     process: &'static str,
     session: &'static str,
+    #[serde(skip)]
     session_error: Option<String>,
     pending: bool,
     issue: bool,
@@ -1026,23 +1028,26 @@ impl ListEntry {
     }
 }
 
-fn status_entry(
-    config: &Config,
-    state: &State,
-    platform: &dyn Platform,
-    key: String,
-) -> StatusEntry {
-    let desired = config.variables.get(&key);
-    let process = std::env::var_os(&key);
-    let shared = config.shares.contains_key(&key);
-    let mut process_status = match_status(desired.map(String::as_str), process.as_deref());
-    let (session_status, session_error) = match platform.get(&key) {
+fn status_entry(config: &Config, state: &State, platform: &dyn Platform, key: &str) -> StatusEntry {
+    let desired = config.variables.get(key);
+    let process = std::env::var_os(key);
+    let shared = config.shares.contains_key(key);
+    let mut process_status = if shared {
+        if process.is_some() {
+            "present"
+        } else {
+            "missing"
+        }
+    } else {
+        match_status(desired.map(String::as_str), process.as_deref())
+    };
+    let (session_status, session_error) = match platform.get(key) {
         Ok(actual) if shared => {
-            process_status = match (process.as_deref(), actual.as_deref()) {
-                (None, _) => "missing",
-                (Some(p), Some(s)) if p != OsStr::new(s) => "different",
-                _ => "present",
-            };
+            if let (Some(p), Some(s)) = (process.as_deref(), actual.as_deref())
+                && p != OsStr::new(s)
+            {
+                process_status = "different";
+            }
             (
                 if actual.is_some() {
                     "present"
@@ -1061,22 +1066,20 @@ fn status_entry(
         ),
         Err(error) => ("unknown", Some(error.to_string())),
     };
-    let config_present = desired.is_some() || shared;
+    let session_desired = desired.is_some() || shared;
     let state_managed = if platform.keys_are_case_insensitive() {
         state
             .managed_keys
             .iter()
-            .any(|managed| managed.eq_ignore_ascii_case(&key))
+            .any(|managed| managed.eq_ignore_ascii_case(key))
     } else {
-        state.managed_keys.contains(&key)
+        state.managed_keys.contains(key)
     };
-    let pending = state_managed != config_present;
+    let pending = state_managed != session_desired;
     let issue = !matches!(process_status, "ok" | "cleared" | "present")
         || !matches!(session_status, "ok" | "cleared" | "present")
         || pending;
     StatusEntry {
-        key,
-        config_present,
         process: process_status,
         session: session_status,
         session_error,
@@ -1096,105 +1099,12 @@ fn status(
     }
     let (mut config, mut state, mut lock) = store.read_snapshot()?;
     loop {
-        let outcome = status_snapshot(store, platform, key.as_deref(), json, &config, &state)?;
+        let outcome = overview::snapshot(store, platform, key.as_deref(), json, &config, &state)?;
         if lock.is_some() || !store.lock_exists()? {
             return Ok(outcome);
         }
         (config, state, lock) = store.read_snapshot()?;
     }
-}
-
-fn status_snapshot(
-    store: &Store,
-    platform: &dyn Platform,
-    key: Option<&str>,
-    json: bool,
-    config: &Config,
-    state: &State,
-) -> Result<Outcome> {
-    let mut keys = managed_keys_for_platform(config, state, platform.keys_are_case_insensitive());
-    if let Some(key) = key {
-        let key = if platform.keys_are_case_insensitive() {
-            keys.iter()
-                .find(|candidate| candidate.eq_ignore_ascii_case(key))
-                .cloned()
-                .unwrap_or_else(|| key.to_owned())
-        } else {
-            key.to_owned()
-        };
-        keys = BTreeSet::from([key]);
-    }
-
-    let executable = executable()?;
-    let integration_ok = match platform.integration_status(config, store.paths(), &executable) {
-        Ok(issue) => issue.is_none(),
-        Err(_) => false,
-    };
-    let entries: Vec<StatusEntry> = keys
-        .into_iter()
-        .map(|key| status_entry(config, state, platform, key))
-        .collect();
-    let issues = state.dirty || !integration_ok || entries.iter().any(|entry| entry.issue);
-
-    if json {
-        let variables = entries
-            .iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "key": entry.key,
-                    "shared": config.shares.get(&entry.key),
-                    "config": if entry.config_present { "present" } else { "absent" },
-                    "process": entry.process,
-                    "session": entry.session,
-                    "pending": entry.pending,
-                    "issue": entry.issue,
-                })
-            })
-            .collect::<Vec<_>>();
-        let output = serde_json::json!({
-            "schema": 1,
-            "platform": platform.name(),
-            "issues": issues,
-            "recovery_pending": state.dirty,
-            "integration": {
-                "ok": integration_ok,
-            },
-            "variables": variables,
-        });
-        return Ok(Outcome::plain(format!("{output}\n")));
-    }
-
-    let mut output = format!(
-        "Integration: {}\nRecovery pending: {}\n",
-        if integration_ok { "ok" } else { "issue" },
-        if state.dirty { "yes" } else { "no" },
-    );
-    if entries.is_empty() {
-        output.push_str("No managed variables.\n");
-    } else {
-        let rows = entries
-            .iter()
-            .map(|entry| {
-                vec![
-                    entry.key.clone(),
-                    if entry.config_present {
-                        "present"
-                    } else {
-                        "absent"
-                    }
-                    .to_owned(),
-                    entry.process.to_owned(),
-                    entry.session.to_owned(),
-                    entry.pending.to_string(),
-                ]
-            })
-            .collect::<Vec<_>>();
-        output.push_str(&render_table(
-            &rows,
-            &["KEY", "CONFIG", "PROCESS", "SESSION", "PENDING"],
-        ));
-    }
-    Ok(Outcome::plain(output))
 }
 
 fn list(
@@ -1217,7 +1127,7 @@ fn list(
     let mut entries = Vec::new();
     for key in &keys {
         let desired = config.variables.get(key);
-        let status = status_entry(&config, &state, platform, key.clone());
+        let status = status_entry(&config, &state, platform, key);
         let mut diagnostics = String::new();
         if status.pending {
             diagnostics.push_str("configuration changed; run sync");
@@ -1292,7 +1202,7 @@ fn list(
 
     let mut output = String::new();
     if keys.is_empty() && !state.dirty && integration_issue.is_none() {
-        output.push_str("No managed variables.\n");
+        output.push_str("No global variables to synchronize.\n");
     } else {
         if !entries.is_empty() {
             let show_status = issues_only || has_issues;
@@ -1321,6 +1231,9 @@ fn list(
         if issues_only && entries.is_empty() && !state.dirty && integration_issue.is_none() {
             output.push_str("No synchronization issues.\n");
         }
+    }
+    if !issues_only && (!config.secrets.is_empty() || !config.profiles.is_empty()) {
+        output.push_str("Run `envup status` for all variables, credentials and scoped bindings without values.\n");
     }
     let outcome = Outcome::plain(output);
     Ok(if fail_on_issues && has_issues {
@@ -1554,6 +1467,98 @@ pub(crate) mod tests {
 
         let outcome = get(&store, "PATH", false, false, true).unwrap();
         assert_eq!(outcome.message, "value\n");
+    }
+
+    #[test]
+    fn status_separates_resource_presence_from_session_delivery() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(root.path()));
+        let cfg = r#"version=1
+[secrets.ENVUP_PRIVATE_FIXTURE]
+source="native:11111111111111111111111111111111"
+note="fiction-note"
+environment="dev"
+[secrets.ENVUP_EXTERNAL_FIXTURE]
+source="op://fiction-vault/fixture/field"
+[environments.dev.variables]
+ENVUP_MODE_FIXTURE="fiction-dev"
+[environments."dev/app".variables]
+ENVUP_MODE_FIXTURE="fiction-project"
+[environments."dev/app".secrets]
+ENVUP_AUTH_FIXTURE="ENVUP_PRIVATE_FIXTURE"
+"#;
+        std::fs::write(store.paths().config_file(), cfg).unwrap();
+        let platform = FakePlatform {
+            case_insensitive: true,
+            ..Default::default()
+        };
+        let query = |key: Option<&str>| {
+            let output = status(&store, &platform, key.map(String::from), true)
+                .unwrap()
+                .message;
+            for marker in ["fiction-", "11111111", "op://"] {
+                assert!(!output.contains(marker));
+            }
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()
+        };
+        let private = query(Some("envup_private_fixture"));
+        let row = &private["variables"][0];
+        assert_eq!(row["config"], "present");
+        assert_eq!(row["key"], "ENVUP_PRIVATE_FIXTURE");
+        assert_eq!(row["storage"], "native");
+        assert_eq!(row["delivery"], "private");
+        assert_eq!(row["environment"], "dev");
+        assert_eq!(row["session"], "cleared");
+        assert_eq!(row["pending"], false);
+        assert_eq!(private["issues"], false);
+        let all = query(None);
+        assert_eq!(all["variables"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            query(Some("ENVUP_EXTERNAL_FIXTURE"))["variables"][0]["storage"],
+            "1password"
+        );
+        let scoped = query(Some("ENVUP_MODE_FIXTURE"));
+        let rows = scoped["variables"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["scope"], "dev");
+        assert_eq!(rows[1]["scope"], "dev/app");
+        assert!(rows.iter().all(|r| r["config"] == "present"
+            && r["storage"] == "config"
+            && r["delivery"] == "scoped"
+            && r["session"] == "n/a"
+            && r["issue"] == false));
+        let alias = query(Some("ENVUP_AUTH_FIXTURE"));
+        assert_eq!(alias["variables"][0]["binding"], "ENVUP_PRIVATE_FIXTURE");
+        assert_eq!(alias["variables"][0]["storage"], "native");
+        let human = status(&store, &platform, None, false).unwrap().message;
+        for name in [
+            "STORAGE",
+            "private",
+            "native",
+            "dev/app",
+            "ENVUP_AUTH_FIXTURE",
+        ] {
+            assert!(human.contains(name), "{human}");
+        }
+        assert!(!human.contains("fiction-") && !human.contains("11111111"));
+        platform
+            .set("ENVUP_PRIVATE_FIXTURE", "fiction-stale")
+            .unwrap();
+        let drift = query(Some("ENVUP_PRIVATE_FIXTURE"));
+        assert_eq!(drift["variables"][0]["session"], "stale");
+        assert_eq!(drift["issues"], true);
+        assert_eq!(query(Some("ENVUP_MODE_FIXTURE"))["issues"], false);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        let mut state = State::default();
+        state.managed_keys.insert("envup_private_fixture".into());
+        store.save_state(&state).unwrap();
+        let pending = query(Some("ENVUP_PRIVATE_FIXTURE"));
+        assert_eq!(pending["variables"].as_array().unwrap().len(), 1);
+        assert_eq!(pending["variables"][0]["pending"], true);
+        assert_eq!(pending["variables"][0]["config"], "present");
+        let human = status(&store, &platform, None, false).unwrap().message;
+        assert!(human.contains("Pending sync for ENVUP_PRIVATE_FIXTURE."));
+        assert!(human.contains("ENVUP_AUTH_FIXTURE <- ENVUP_PRIVATE_FIXTURE"));
     }
 
     #[test]

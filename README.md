@@ -77,7 +77,8 @@ Setup preserves existing startup contents, does not duplicate an existing integr
 
 The shell integration registers dynamic Tab completion powered by `clap_complete`. Candidates come from the same Clap command definition used for parsing. Hidden `init` and internal protocol commands are not offered as candidates.
 
-- `get`, `status`, `unset`, and `secret migrate` complete ordinary variable names.
+- `status` completes global, scoped and credential names, including binding targets.
+- `get`, `unset`, and `secret migrate` complete ordinary variable names.
 - `secret status`, `secret unset`, `exec --secret`, and `exec --stdin-from` complete registered secret names.
 
 Completion reads names from `config.toml` without fetching credentials or displaying values, notes, or references. In Windows PowerShell 5.1, press Tab directly after a subcommand to list its options; an already-typed `-` is handled by PowerShell's own parameter-name completion before the custom completer runs.
@@ -122,6 +123,7 @@ envup set EDITOR nvim
 envup set EDITOR --note "Default editor"
 envup set EMPTY ""
 envup get EDITOR
+envup status
 envup status EDITOR --json
 envup exec -- python script.py
 envup list
@@ -131,6 +133,19 @@ envup unset EMPTY
 envup sync --dry-run --json
 envup sync
 ```
+
+### Inspect resources without values
+
+Run `envup status` for an overview, or `envup status API_TOKEN --json` to find a name across scopes. Each row describes a definition. A configured credential can be private, with no copy in the current process or user session. Use `secret status KEY` to check its availability separately.
+
+| Scope | Expected observation |
+| --- | --- |
+| Global variable | `ok` when the observed value matches configuration |
+| Private credential | `cleared` when no same-name copy is present. A leftover copy is `stale` |
+| Shared credential | `present` records presence only. A process copy differing from the session shows `different` |
+| Environment or project | `n/a` for process and session. Values and bindings apply on demand |
+
+In schema 1, match rows in `variables` by `key` and `scope` together. A null scope identifies the unscoped entry. Each scoped row names its defining environment or project and any mapped credential alias in `binding`. Inherited definitions are listed once at their source. `storage` identifies config, native storage or an external provider. `delivery` is `global`, `private`, `shared`, `scoped` or `unmanaged`. Check `pending` for outstanding session management, `recovery_pending` for interrupted synchronization and `credential_cleanup_pending` for credential cleanup. An observed mismatch alone does not prove a write was interrupted.
 
 ### Private credentials
 
@@ -333,7 +348,7 @@ For Bash or Zsh, use `envup import bash PATH` or `envup import zsh PATH`. These 
 
 ## Automation and AI agents
 
-Use `status [KEY] --json` for zero-write inspection without values, notes, or lock-file creation. For private names, use `secret list --json` or `secret status KEY --json`. Prefer `import ... --dry-run --json` to parsing tables. JSON schemas are versioned. Error codes include `key_not_found`, `secret_not_found`, `secret_expired`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`.
+Use `status [KEY] --json` for zero-write inspection without values, notes, or lock-file creation. Use `secret list --json` for offline credential policies and `secret status KEY --json` for availability. Prefer `import ... --dry-run --json` to parsing tables. JSON schemas are versioned. Error codes include `key_not_found`, `secret_not_found`, `secret_expired`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`.
 
 Have the user supply private input directly. Never use environment dumps, `list`, `get --reveal`, or `export` to diagnose credentials. `get --reveal` is limited to ordinary keys. Confirm the consumer and required access before using `exec --secret`, `--stdin-from`, or `--use`. Declare the agreed `--agent` label and request only the resources required for the task.
 

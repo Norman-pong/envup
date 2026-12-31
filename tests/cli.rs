@@ -204,12 +204,7 @@ fn completion_separates_ordinary_keys_and_secret_names_without_exposing_metadata
     )
     .unwrap();
 
-    for command in [
-        &["get"][..],
-        &["status"],
-        &["unset"],
-        &["secret", "migrate"],
-    ] {
+    for command in [&["get"][..], &["unset"], &["secret", "migrate"]] {
         let output = complete(&config_dir, &[command, &[""]].concat());
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
@@ -227,6 +222,27 @@ fn completion_separates_ordinary_keys_and_secret_names_without_exposing_metadata
         assert!(output.stderr.is_empty(), "{output:?}");
         assert_eq!(output.stdout, b"EDITOR");
     }
+    let contents = format!(
+        "{contents}[environments.dev.variables]\nMODE='fiction-scoped-value'\n[environments.dev.secrets]\nTOKEN='API_PRIVATE'\n"
+    );
+    fs::write(config_dir.join("config.toml"), &contents).unwrap();
+    let output = complete(&config_dir, &["status", ""]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('-'))
+            .collect::<Vec<_>>(),
+        [
+            "API_PRIVATE",
+            "API_TOKEN",
+            "EDITOR",
+            "EMPTY",
+            "MODE",
+            "TOKEN"
+        ]
+    );
     for command in [
         ["secret", "unset"],
         ["secret", "status"],

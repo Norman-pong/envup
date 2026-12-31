@@ -448,6 +448,10 @@ fn shared_native_lifecycle_filters_reads_and_recovers_old_copies() {
     .unwrap()
     .message;
     assert!(report.contains("\"session\":\"present\""));
+    let info: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(info["variables"][0]["storage"], "native");
+    assert_eq!(info["variables"][0]["delivery"], "shared");
+    assert_eq!(info["variables"][0]["pending"], false);
     assert!(!report.contains("fixture"));
     let audit = crate::inspection::audit(&store, true, false)
         .unwrap()

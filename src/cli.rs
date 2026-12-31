@@ -84,12 +84,12 @@ pub enum Command {
         )]
         reveal: bool,
     },
-    #[command(about = "Show value-free status without creating store files")]
+    #[command(about = "Show all resources, scopes and session status without values or writes")]
     Status {
         #[arg(
             value_name = "KEY",
-            help = "Inspect one variable name",
-            add = clap_complete::ArgValueCandidates::new(variable_candidates)
+            help = "Inspect this name across global, private and scoped definitions",
+            add = clap_complete::ArgValueCandidates::new(resource_candidates)
         )]
         key: Option<String>,
         #[arg(long, help = "Print a structured JSON result")]
@@ -158,7 +158,7 @@ Use a different variable name or pass the value on stdin:
     Check(crate::inspection::CheckArgs),
     #[command(about = "Print a configuration template for ssh, postgres, openai, github or docker")]
     Template { name: String },
-    #[command(about = "Show synchronization status")]
+    #[command(about = "List global values and sync diagnostics. Use status for all resources")]
     List {
         #[command(flatten)]
         scope: crate::scope::Scope,
@@ -303,6 +303,20 @@ pub(crate) fn variable_candidates() -> Vec<CompletionCandidate> {
     completion_config()
         .variables
         .into_keys()
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+fn resource_candidates() -> Vec<CompletionCandidate> {
+    let config = completion_config();
+    let keys = config.variables.keys().chain(config.secrets.keys()).chain(
+        config
+            .profiles
+            .values()
+            .flat_map(|profile| profile.variables.keys().chain(profile.secrets.keys())),
+    );
+    keys.collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .map(CompletionCandidate::new)
         .collect()
 }

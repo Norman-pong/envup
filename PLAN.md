@@ -70,7 +70,7 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 | `envup set KEY --note TEXT` | 只更新已有变量的备注，不重写变量值或平台会话；空备注清除 |
 | `envup unset KEY` | 从配置、当前 shell 和系统会话删除；同时删除显示策略和备注；操作幂等，无需 `--force` |
 | `envup get KEY [--json] [--reveal]` | 从权威配置读取单键；默认脱敏，`--reveal` 输出无附加换行的原始值 |
-| `envup status [KEY] [--json]` | 零写入查询配置、当前进程、平台会话、集成和恢复状态；不输出值或备注，不创建目录或锁文件；指定键时 `issues` 只覆盖该键及全局集成/恢复状态 |
+| `envup status [KEY] [--json]` | 无值总览普通变量、凭据和环境或项目定义。按键查询返回各作用域的同名定义，不读凭据库，不输出备注或引用路径，不创建文件。单键 `issues` 只覆盖该键及全局集成、恢复和清理状态 |
 | `envup set/get/unset/list … --env ENV [--project P]` | 只操作选定的普通变量。读取含继承值，删除只移除本层定义，备注仅支持全局 |
 | `envup secret set KEY [--username NAME] [--env ENV] [--manual]` | 隐藏输入，`--confirm` 二次核对，`--stdin` 读受保护管道，`--generate` 直接保存随机 24 字符值。三选一。用户名参数对命令行可见，密码不能作为参数 |
 | `envup secret share KEY [--dry-run]` / `envup secret unshare KEY [--dry-run]` | 仅无环境及到期限制的本机非手动单值凭据可共享。交互重输键名，Windows 另确认持久明文。撤销保留凭据，轮换更新会话，删除同步清除 |
@@ -116,7 +116,8 @@ WindowsTest1787 已在 PowerShell 5.1 下核验同一 CI artifact SHA-256 `0bcda
 - `exec` 默认继承父环境，应用全局普通值，移除陈旧受管键和同名私密键。`--clean` 或 `--env` 从空环境开始，可用 `--keep` 指定保留的继承值。`--only` 选择全局普通值，环境、项目与 `--set` 依次覆盖。`--require` 检查最终目标名称。
 - 只有 `--secret [TARGET=]SOURCE`、`--stdin-from SOURCE` 和 `--use TARGET` 会为子进程取凭据；同一来源只取一次。`--prompt TARGET` 隐藏输入且不保存。目标冲突、缺失、过期或取值失败时不启动子进程。`--dry-run [--json]` 不取值、不提示、不启动。命令参数按操作系统参数传递，保留子进程退出状态。
 - `get --json`、`status --json`、`list --json` 和导入 dry-run JSON 提供稳定机器错误码，警告进入结构化 `warnings`，不混入表格。
-- `status` 使用无值 schema，区分 `process` 与平台 `session`；已有锁在整个观察期间持有共享读锁，无锁时在平台读取后再次检查并在必要时加锁重读，不创建任何存储文件。诊断详情仍由 `list` 提供，配置与状态解析错误只报告路径、字节位置和 schema 提示，不回显标量内容。
+- `status` 的 schema 1 以 `key` 和 `scope` 标识定义，`config` 表示注册情况，`storage` 表示存储，`delivery` 区分全局、私有、共享、按需和未管理。`process` 和 `session` 分别观察当前进程和平台会话，私有键无副本为 `cleared`，按需定义为 `n/a`。`pending` 仅比较会话目标和受管记录，凭据待清理单列 `credential_cleanup_pending`。
+- `status` 发现已有锁时，在整个观察期间持有共享读锁，无锁时在平台读取后再次检查并在必要时加锁重读，不创建任何存储文件。诊断详情仍由 `list` 提供，配置与状态解析错误只报告路径、字节位置和 schema 提示，不回显标量内容。
 
 ### Agent 的凭据使用
 

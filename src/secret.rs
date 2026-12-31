@@ -338,6 +338,16 @@ fn input(key: &str, stdin: bool, confirm: bool) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
+pub(crate) fn storage(secret: &Secret) -> &'static str {
+    if secret.source.starts_with("native:") {
+        "native"
+    } else if secret.source.starts_with("op://") {
+        "1password"
+    } else {
+        "bitwarden"
+    }
+}
+
 fn inspect(
     store: &Store,
     key: Option<String>,
@@ -361,12 +371,9 @@ fn inspect(
         if selected.is_some_and(|name| name != key) {
             continue;
         }
-        let provider = if binding.source.starts_with("native:") {
-            credential::native_name()
-        } else if binding.source.starts_with("op://") {
-            "1password"
-        } else {
-            "bitwarden"
+        let provider = match storage(binding) {
+            "native" => credential::native_name(),
+            other => other,
         };
         let status = backend.map_or("unchecked", |b| availability(binding, b));
         let reminder = reminder(binding)?;

@@ -13,7 +13,7 @@ Use the project's own configuration for project-only `.env` files. Keep user-wid
 
 Locate envup with `command -v envup` or PowerShell `Get-Command envup`. Verify `envup --version` (1.0.0+). Offer `brew install norman-pong/tap/envup` or `cargo install envup` when available. Get authorization before installing or upgrading, then recheck the version.
 
-Use `envup status KEY --json` for an ordinary key, `envup secret list --json` for private names, or `envup secret status KEY --json` for credential metadata. These omit values and notes and create no store files. `list` and `get` create local audit records. Use `status` for strict no-write checks.
+Use `envup status --json` for an overview or `envup status KEY --json` across scopes. Match `key` and `scope` together. Check `storage` and `delivery`. A registered private credential normally shows `cleared` for process and session. Scoped definitions show `n/a`. Use `envup secret list --json` for offline policy or `envup secret status KEY --json` for availability. These omit values and notes and create no store files. `list` and `get` create local audit records. Use `status` for strict no-write checks.
 
 ## Choose the scope
 
