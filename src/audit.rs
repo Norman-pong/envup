@@ -382,3 +382,70 @@ pub(crate) fn history(store: &Store, filters: &Filters, json: bool) -> Result<Ou
         ],
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{execute, tests::FakePlatform};
+    use crate::cli::Cli;
+    use crate::config::Paths;
+    use clap::Parser;
+
+    #[test]
+    fn local_commands_pair_requests_with_results_without_storing_values_or_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(tmp.path()));
+        let platform = FakePlatform::default();
+        let invoke = |args: &[&str]| {
+            let command = Cli::try_parse_from(["envup"].into_iter().chain(args.iter().copied()))
+                .unwrap()
+                .command;
+            record(&store, request(&command), || {
+                execute(command, &store, &platform, true)
+            })
+        };
+        let set = invoke(&["set", "COLOR", "fixture-value", "--note", "fixture-note"]).unwrap();
+        assert_eq!(set.shell.unwrap().values["COLOR"], "fixture-value");
+        assert!(
+            invoke(&["get", "COLOR"])
+                .unwrap()
+                .message
+                .contains("fixture-value")
+        );
+        assert!(invoke(&["list"]).unwrap().message.contains("fixture-note"));
+        invoke(&["sync", "--dry-run"]).unwrap();
+        invoke(&["sync"]).unwrap();
+        assert!(
+            invoke(&["unset", "COLOR"])
+                .unwrap()
+                .shell
+                .unwrap()
+                .unset
+                .contains("COLOR")
+        );
+        assert_eq!(
+            invoke(&["get", "COLOR"]).unwrap_err().code(),
+            "key_not_found"
+        );
+        let report = invoke(&["audit", "--json"]).unwrap().message;
+        assert!(!report.contains("fixture-"));
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let events = json["events"].as_array().unwrap();
+        let expected = [
+            ("set", "shell_update_emitted"),
+            ("get", "ok"),
+            ("list", "ok"),
+            ("sync", "shell_update_emitted"),
+            ("unset", "shell_update_emitted"),
+            ("get", "key_not_found"),
+        ];
+        assert_eq!(events.len(), expected.len() * 2);
+        for (pair, (action, result)) in events.as_chunks::<2>().0.iter().zip(expected) {
+            assert_eq!(pair[0]["id"], pair[1]["id"]);
+            assert_eq!(pair[0]["result"], "started");
+            assert_eq!(pair[1]["request"]["action"], action);
+            assert_eq!(pair[1]["result"], result);
+            assert!(pair[1]["request"]["declared_agent"].is_null());
+        }
+    }
+}

@@ -356,7 +356,15 @@ esac
     .stderr(predicate::str::contains("denied"));
     assert!(!calls.exists());
     let use_both = |project: &str, agent: &str, expected: &str| {
-        context(project,agent).args(["--use","API_KEY","--use","SHARED","--","/bin/sh","-c",r#"test "$SHARED" = fiction-shared && test "$API_KEY" = "$1" && test -z "$OTHER$A_KEY$B_KEY""#,"sh",expected]).assert().success().stdout("");
+        let verify = r#"test "$SHARED" = fiction-shared && test "$API_KEY" = "$1" && test -z "$OTHER$A_KEY$B_KEY""#;
+        context(project, agent)
+            .args([
+                "--use", "API_KEY", "--use", "SHARED", "--", "/bin/sh", "-c", verify, "sh",
+                expected,
+            ])
+            .assert()
+            .success()
+            .stdout("");
     };
     use_both("A", "alice", "fiction-token-a");
     run(

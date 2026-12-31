@@ -279,13 +279,17 @@ fn restored_login_reaches_only_authorized_child_as_a_pair() {
     )
     .unwrap();
     let run = || {
-        crate::exec::run_with(&store,crate::exec::ExecArgs{
-        profile:Some("dev".into()),project:Some("A".into()),agent:Some("a".into()),
-        uses:vec!["ACCOUNT".into()],
-        command:vec!["/bin/sh".into(),"-c".into(),r#"test "$ACCOUNT_USERNAME" = fiction-user && test "$ACCOUNT_PASSWORD" = 'fiction-line-1
-fiction-line-2' && test -z "$TOKEN$TEST_ACCOUNT""#.into()],
-        ..Default::default()
-    },false,&vault)
+        let verify = r#"test "$ACCOUNT_USERNAME" = fiction-user && test "$ACCOUNT_PASSWORD" = 'fiction-line-1
+fiction-line-2' && test -z "$TOKEN$TEST_ACCOUNT""#;
+        let args = crate::exec::ExecArgs {
+            profile: Some("dev".into()),
+            project: Some("A".into()),
+            agent: Some("a".into()),
+            uses: vec!["ACCOUNT".into()],
+            command: vec!["/bin/sh".into(), "-c".into(), verify.into()],
+            ..Default::default()
+        };
+        crate::exec::run_with(&store, args, false, &vault)
     };
     let reads = vault.reads.get();
     assert_eq!(run().unwrap_err().code(), "access_denied");
@@ -295,4 +299,92 @@ fiction-line-2' && test -z "$TOKEN$TEST_ACCOUNT""#.into()],
     assert_eq!(vault.reads.get(), reads + 1);
     let history = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap();
     assert!(history.contains("TEST_ACCOUNT") && !history.contains("fiction"));
+}
+
+#[cfg(unix)]
+#[test]
+fn projects_can_switch_a_shared_login_independently_after_partial_rollout() {
+    use crate::profile::{ProfileCommand, run};
+    use crate::scope::{Grant, change};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let (cfg, original) = source();
+    let mut archive = collect(&cfg, &original).unwrap();
+    archive.records.push(Record {
+        name: "NEXT_ACCOUNT".into(),
+        data: Data::Native("fiction-user\nfiction-next".into()),
+        login: true,
+        manual: false,
+        environment: Some("dev".into()),
+        note: None,
+        expires: None,
+        rotate_on: None,
+    });
+    let vault = Vault::default();
+    restore(&store, &vault, &archive, &options()).unwrap();
+    let bind = |project: &str, source: &str| {
+        run(
+            &store,
+            ProfileCommand::Bind {
+                name: format!("dev/{project}"),
+                target: "ACCOUNT".into(),
+                source: source.into(),
+            },
+        )
+        .unwrap();
+    };
+    let use_login = |project: &str, script: &str| {
+        let args = crate::exec::ExecArgs {
+            profile: Some("dev".into()),
+            project: Some(project.into()),
+            agent: Some(format!("agent-{project}")),
+            uses: vec!["ACCOUNT".into()],
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        crate::exec::run_with(&store, args, false, &vault)
+            .unwrap()
+            .exit_code
+            .unwrap()
+    };
+    let old = r#"test "$ACCOUNT_USERNAME" = fiction-user && test "$ACCOUNT_PASSWORD" = 'fiction-line-1
+fiction-line-2'"#;
+    let new =
+        r#"test "$ACCOUNT_USERNAME" = fiction-user && test "$ACCOUNT_PASSWORD" = fiction-next"#;
+    for project in ["A", "B"] {
+        bind(project, "TEST_ACCOUNT");
+        for resource in ["TEST_ACCOUNT", "NEXT_ACCOUNT"] {
+            change(
+                &store,
+                Grant {
+                    env: "dev".into(),
+                    project: project.into(),
+                    agent: format!("agent-{project}"),
+                    resource: resource.into(),
+                },
+                true,
+            )
+            .unwrap();
+        }
+        assert_eq!(use_login(project, old), 0);
+    }
+    bind("A", "NEXT_ACCOUNT");
+    assert_eq!(use_login("A", new), 0);
+    bind("B", "NEXT_ACCOUNT");
+    assert_eq!(use_login("B", &format!("{new} && exit 17")), 17);
+    bind("B", "TEST_ACCOUNT");
+    assert_eq!(use_login("B", old), 0);
+    assert_eq!(use_login("A", new), 0);
+    let history = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap();
+    assert!(!history.contains("fiction"));
+    let failed = history
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|e| e["exit_code"] == 17)
+        .unwrap();
+    assert_eq!(failed["request"]["scope"], "dev/B");
+    assert_eq!(failed["request"]["resources"], json!(["NEXT_ACCOUNT"]));
+    assert_eq!(failed["result"], "child_exited");
+    bind("B", "NEXT_ACCOUNT");
+    assert_eq!(use_login("B", new), 0);
 }
