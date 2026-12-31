@@ -34,7 +34,7 @@ cargo install --path .
 
 Rust `1.100.1` or a newer stable release is required.
 
-This source tree targets **0.7.0 (unreleased)**. Verify `envup --version` before using these examples. Package managers and the public skill may still target an earlier release. Use a matching binary and restart integrated shells after upgrading. The `profile` command becomes `env`, `exec --env` selects an environment, and one-command overrides use `--set KEY=VALUE`. Review imports and take a backup before switching versions. Avoid mixing binaries against the same directory.
+This source tree targets **1.0.0 (release candidate, unpublished)**. Verify `envup --version` before using these examples. Package managers and the public skill may still target an earlier release. Use a matching binary and restart integrated shells after upgrading. The `profile` command becomes `env`, `exec --env` selects an environment, and one-command overrides use `--set KEY=VALUE`. Review imports and take a backup before switching versions. Avoid mixing binaries against the same directory.
 
 ## Agent Skill
 

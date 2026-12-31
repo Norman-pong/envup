@@ -105,7 +105,11 @@ try {
 
     $importPath = Join-Path $PSScriptRoot 'replace.toml'
     [IO.File]::WriteAllText($importPath, "version = 1`n`n[variables]`nenvup_case_probe = `"after`"`n", [Text.UTF8Encoding]::new($false))
-    & envup import toml $importPath
+    $conflict = & envup import toml $importPath --dry-run --json
+    Assert-Condition ($LASTEXITCODE -ne 0) 'default import overwrote a case-insensitive conflict'
+    Assert-Condition (($conflict | Out-String).Contains('import_conflict')) 'default import conflict missing'
+    Assert-Condition ((Read-Probe 'ENVUP_CASE_PROBE') -eq 'before') 'preview changed the registry'
+    & envup import toml $importPath --replace
     Assert-Exit 'TOML replace failed'
     envup sync
     Assert-Exit 'case sync failed'

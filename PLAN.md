@@ -1,12 +1,12 @@
 # envup 实施计划
 
-当前开发版本为 **0.7.0，未发布**。0.6.0 已发布至 [crates.io](https://crates.io/crates/envup/0.6.0) 和 [Homebrew Tap](https://github.com/Norman-pong/homebrew-tap/commit/aba7f5aa20038ea8e6f73419322908686a12b36d)。以下历史记录只证明对应版本的验收结果。
+当前开发版本为 **1.0.0，未发布**。0.6.0 已发布至 [crates.io](https://crates.io/crates/envup/0.6.0) 和 [Homebrew Tap](https://github.com/Norman-pong/homebrew-tap/commit/aba7f5aa20038ea8e6f73419322908686a12b36d)。以下历史记录只证明对应版本的验收结果。
 
-### 0.7.0 版本边界
+### 1.0.0 版本边界
 
 - 单一 Rust CLI 同时服务人类和可信本地 Agent。提供全局变量、共享环境、项目覆盖、登录记录、独立凭据、显式注入、按资源授权、操作审计与本地迁移。两个项目的例子见[交接与验收](docs/codex-handoff.md)。
 - 这是破坏性变更。`profile` 改为 `env`，`exec --env` 选择环境，单次明文覆盖改用 `--set`。绑定只定义名称映射。`audit` 默认查活动记录，检查风险用 `audit --issues`。普通导入默认合并，覆盖须明确选择。保留版本 1 的配置容器，旧配置中的 `profiles` 可读，新字段写入后不能保证旧二进制可用。先备份并统一 CLI 和 shell 集成版本。
-- 后续小版本优先处理真实平台差异和实际接入反馈。跨项目自动轮换、应用专属适配、独立权限域及 MCP/SDK 均未排期。1.0 的前提是命令、迁移契约及三平台恢复路径稳定。
+- 将原 0.7 开发范围直接收敛为 1.0.0 候选。稳定边界包括显式选择与按项目授权、普通和加密迁移契约、失败可恢复及本地审计。跨项目自动轮换、应用专属适配、独立权限域及 MCP/SDK 均未排期。
 
 ### 0.6.0 发布与验收
 
@@ -398,11 +398,11 @@ tests/
 - 从实际子进程核对选择性继承、Profile 与显式映射冲突、输入字节、退出码和失败不启动。三格式回归覆盖旧配置、模板拒绝和本地绑定保护。
 - 三平台真实验收分别记录 `native_credentials`、`secret_exec`、`credential_cleanup`。旧版日志、伪后端、交叉检查或仅记录缺口均不满足本版发布条件。
 
-### M8：0.7.0 人类与 Agent 共用及本地迁移
+### M8：1.0.0 人类与 Agent 共用及本地迁移
 
 - 以两个独立项目验证普通值继承与覆盖、共享账号、各自令牌、拒绝跨环境使用、单独撤权、命令退出码和日志脱敏。
 - 隔离验证普通和加密迁移的预览、冲突、不覆盖、损坏、部分失败、恢复与本地重新授权。
-- 发布前仍须从同一候选版本完成三平台系统凭据与会话回归、跨平台迁移、真实剪贴板及 PowerShell 集成验收。测试替身和交叉检查不能替代。
+- 发布前须从同一次 CI 的候选产物完成三平台系统凭据与会话回归、跨平台迁移、隔离的真实剪贴板及 PowerShell 集成验收。macOS 还需验证重载 LaunchAgent 读取正确配置。记录每项实测与缺口，按发布技能检查候选台账。测试替身和交叉检查不能替代。
 
 ## 11. 测试与完成标准
 
@@ -442,7 +442,7 @@ cargo build --release
 - `rust-toolchain.toml` 使用 `stable` 通道；初始化版本为 Rust `1.100.1`，即初始化时 rustup 提供的最新 stable，`rust-version` 记录该最低版本。
 - 使用 Rust 2024 edition，提交 `Cargo.lock` 以保证应用依赖可复现。
 - 优先使用标准库，避免为简单逻辑引入运行时或异步框架。
-- 依赖清单以 `Cargo.toml` 为准。0.7.0 使用 age、keyring、平台凭据元数据接口、rpassword、getrandom、zeroize 和 time；应用层沿用同步 I/O。
+- 依赖清单以 `Cargo.toml` 为准。1.0.0 使用 age、keyring、平台凭据元数据接口、rpassword、getrandom、zeroize 和 time；应用层沿用同步 I/O。
 - 每个依赖在引入时通过 `cargo add` 获取当时最新稳定兼容版本，不使用 `*` 或未经核实的版本号。
 - 升级 Rust 或依赖属于独立变更，需要重新运行受影响测试，不在功能改动中夹带批量升级。
 

@@ -26,6 +26,10 @@ STAGES = (
 )
 PLATFORMS = ("windows", "linux", "macos")
 CREDENTIAL_COVERAGE = {"native_credentials", "secret_exec", "credential_cleanup"}
+STABLE_COVERAGE = {
+    "actual_entry_points", "scoped_delivery", "audited_grants",
+    "portable_migration", "encrypted_migration", "recovery",
+}
 CI_ARTIFACTS = {
     "windows": ("envup-windows-x86_64", "envup.exe"),
     "linux": ("envup-linux-x86_64", "envup"),
@@ -415,6 +419,11 @@ def validate_platform_result(state, platform, result):
             raise FlowError(
                 f"{platform} requires credential coverage: {','.join(sorted(missing))}"
             )
+    if version_key(state["version"]) >= (1, 0, 0):
+        required = STABLE_COVERAGE | ({"launch_agent_restore"} if platform == "macos" else set())
+        missing = required - (set(coverage) - set(gaps))
+        if missing:
+            raise FlowError(f"{platform} requires coverage: {','.join(sorted(missing))}")
     if (
         platform == "windows"
         and result.get("process_adapter") != "temporary_cmd_forwarder"
@@ -434,16 +443,22 @@ def check_state(repo, state, target, clean=False):
         raise FlowError(f"target {target} is blocked by {','.join(missing)}")
     verified_ci_run(repo, state)
     gaps = set()
+    clipboard_verified = False
     for stage in STAGES:
         entry = state["stages"][stage]
         if entry["status"] != "passed" or stage == "ci":
             continue
         path = verified_evidence_path(repo, state, stage)
         if stage in PLATFORMS:
-            actual = validate_platform_result(state, stage, read_json(path))
+            result = read_json(path)
+            actual = validate_platform_result(state, stage, result)
+            if "isolated_clipboard" in result["coverage"] and "isolated_clipboard" not in actual:
+                clipboard_verified = True
             if entry.get("gaps") != actual:
                 raise FlowError(f"recorded gaps differ from evidence: {stage}")
             gaps.update(actual)
+    if version_key(state["version"]) >= (1, 0, 0) and not clipboard_verified:
+        raise FlowError("isolated_clipboard evidence required on at least one platform")
     if state["gaps"] != sorted(gaps):
         raise FlowError("release gaps differ from platform evidence")
     if target == "crates":
@@ -542,6 +557,14 @@ def validate_public_skill(current, public):
             "exec --secret",
             "exec --stdin-from",
         ):
+            if f"`envup {command} " not in public:
+                raise FlowError(f"public skill does not cover envup {command}")
+
+
+    if version_key(current) >= (1, 0, 0):
+        if version_key(compatibility[1]) < (1, 0, 0):
+            raise FlowError("public skill scoped delivery requires envup 1.0.0")
+        for command in ("exec --env", "audit", "secret export", "secret import"):
             if f"`envup {command} " not in public:
                 raise FlowError(f"public skill does not cover envup {command}")
 

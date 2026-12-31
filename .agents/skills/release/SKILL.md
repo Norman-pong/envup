@@ -37,7 +37,7 @@ python3 "$release_tool" show --state "${state:?}"
 
 仅需准备新候选时，按 SemVer 更新 `Cargo.toml` 和本包 `Cargo.lock`，不夹带依赖升级。复核最终差异、敏感信息、测试隔离和文档声明。区分实际执行、条件跳过和未运行；找不到 `pwsh` 后的提前返回不算真实 PowerShell 通过。
 
-从 0.6.0 起，核对公共技能的最低版本与 `secret set`、`exec --secret`、`exec --prompt` 示例。验证旧版普通配置、三格式导入导出、Profile、模板拒绝、无值检查和预览。测试与打包在同一 target 目录串行执行，避免打包替换测试正在调用的二进制。
+从 0.6.0 起，核对公共技能的最低版本与 `secret set`、`exec --secret`、`exec --prompt` 示例。验证旧版普通配置、三格式导入导出、旧 profiles 读取、模板拒绝、无值检查和预览。测试与打包在同一 target 目录串行执行，避免打包替换测试正在调用的二进制。
 
 从仓库根目录运行门禁，日志保存在仓库外。任何命令或日志写入失败都应停止，禁止登记成功：
 
@@ -123,8 +123,15 @@ python3 "$release_tool" record-artifact --state "$state" --platform macos --path
 从 0.6.0 起，每个平台还需要下列实测证据。获准后，在专用测试用户和隔离配置中用虚构值手动验证；`ENVUP_CONFIG_DIR` 无法隔离系统凭据或会话。缺环境或授权时停止发布，不能将测试替身、交叉编译或缺口登记为通过。
 
 - `native_credentials`：在 macOS Keychain、Linux Secret Service、Windows Credential Manager 分别核验隐藏输入、保存、状态、轮换和明文迁移。核对配置与导出无私密值；不可用时不落明文。
-- `secret_exec`：普通执行不取凭据，显式映射、Profile 和标准输入只交给目标程序。用只返回退出码的可信消费者验证结果；记录真实 `op`、`bw` 覆盖情况和未测项。
+- `secret_exec`：普通执行不取凭据，显式映射、按环境选择和标准输入只交给目标程序。用只返回退出码的可信消费者验证结果；记录真实 `op`、`bw` 覆盖情况和未测项。
 - `credential_cleanup`：解绑、删除、重试，回查原生条目、平台测试键与 `cleanup_pending`，确认无残留。证据中只记录操作、结果与清理，禁止记录值、长度、备注或环境转储。
+
+从 1.0.0 起，公共技能最低版本为 1.0.0。三平台各自还需下列证据，写入 `coverage`。实际执行情况另附脱敏记录。
+
+- `actual_entry_points` 通过真实 shell、用户会话和新进程核对变化。`recovery` 验证漂移或中断后的恢复与重复同步。
+- `scoped_delivery` 验证共享环境、两个项目及最小注入。`audited_grants` 核对授权、拒绝、撤权、结果及日志脱敏。
+- `portable_migration` 与 `encrypted_migration` 使用其他平台导出的普通文件和加密备份，核实预览、冲突、引用、系统凭据回读和重新授权。
+- macOS 另需 `launch_agent_restore`，重载原始 plist，核实正确配置来源及登录恢复。至少一个平台需 `isolated_clipboard`，在独立剪贴板上交互确认、回读虚构值并清空。不能触碰用户剪贴板。
 
 Windows 还必须包含 `"process_adapter":"temporary_cmd_forwarder"`。逐一将 `platform` 设为 `windows`、`linux`、`macos` 登记，脚本会核对版本、源码、artifact、回归、清理和缺口：
 

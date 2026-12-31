@@ -2,7 +2,7 @@
 name: envup
 description: Use envup to manage persistent user environment variables, store private credentials, select a shared environment and project, run a trusted command with explicit grants, and diagnose or recover synchronization.
 license: MIT
-compatibility: Requires envup 0.7.0 or newer.
+compatibility: Requires envup 1.0.0 or newer.
 ---
 
 # envup
@@ -11,7 +11,7 @@ Use the project's own configuration for project-only `.env` files. Keep user-wid
 
 ## Start with a read-only check
 
-Locate envup with `command -v envup` or PowerShell `Get-Command envup`. Verify `envup --version` (0.7.0+). Offer `brew install norman-pong/tap/envup` or `cargo install envup` when available. Get authorization before installing or upgrading, then recheck the version.
+Locate envup with `command -v envup` or PowerShell `Get-Command envup`. Verify `envup --version` (1.0.0+). Offer `brew install norman-pong/tap/envup` or `cargo install envup` when available. Get authorization before installing or upgrading, then recheck the version.
 
 Use `envup status KEY --json` for an ordinary key, `envup secret list --json` for private names, or `envup secret status KEY --json` for credential metadata. These omit values and notes and create no store files. `list` and `get` create local audit records. Use `status` for strict no-write checks.
 

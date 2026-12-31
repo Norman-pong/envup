@@ -216,6 +216,52 @@ class ReleaseStateTests(unittest.TestCase):
                     with self.assertRaisesRegex(release.FlowError, item):
                         release.validate_platform_result(state, platform, result)
 
+    def test_stable_release_needs_delivery_migration_and_recovery(self):
+        state = release.new_state("1.0.0", SOURCE)
+        for platform in release.PLATFORMS:
+            state["artifacts"][platform] = ARTIFACT
+            result = self.platform_result(platform)
+            result["version"] = "1.0.0"
+            with self.assertRaisesRegex(release.FlowError, "scoped_delivery"):
+                release.validate_platform_result(state, platform, result)
+            result["coverage"].extend([
+                "actual_entry_points", "scoped_delivery", "audited_grants",
+                "portable_migration", "encrypted_migration", "recovery",
+            ])
+            if platform == "macos":
+                with self.assertRaisesRegex(release.FlowError, "launch_agent_restore"):
+                    release.validate_platform_result(state, platform, result)
+                result["coverage"].append("launch_agent_restore")
+            self.assertEqual(release.validate_platform_result(state, platform, result), [])
+            for item in result["coverage"][5:]:
+                with self.subTest(platform=platform, item=item):
+                    result["gaps"] = [item]
+                    with self.assertRaisesRegex(release.FlowError, item):
+                        release.validate_platform_result(state, platform, result)
+
+    def test_stable_prepublication_needs_an_isolated_clipboard(self):
+        state = release.new_state("1.0.0", SOURCE)
+        self.advance_to_ci(state)
+        for platform in release.PLATFORMS:
+            state["artifacts"][platform] = ARTIFACT
+            result = self.platform_result(platform)
+            result["version"] = "1.0.0"
+            result["coverage"].extend(sorted(release.STABLE_COVERAGE))
+            if platform == "macos":
+                result["coverage"].append("launch_agent_restore")
+            path = self.root / f"{platform}.json"
+            release.write_json(path, result)
+            release.apply_record(self.repo, state, platform, "passed", path)
+            state["stages"][platform]["gaps"] = []
+        with self.assertRaisesRegex(release.FlowError, "isolated_clipboard"):
+            release.check_state(self.repo, state, "crates")
+        path = self.root / "linux.json"
+        result = release.read_json(path)
+        result["coverage"].append("isolated_clipboard")
+        release.write_json(path, result)
+        state["stages"]["linux"]["evidence"] = release.evidence(path)
+        self.assertTrue(release.check_state(self.repo, state, "crates")["ok"])
+
     def test_published_050_evidence_still_valid_without_credentials(self):
         state = release.new_state("0.5.0", SOURCE)
         state["artifacts"]["windows"] = ARTIFACT
@@ -246,6 +292,16 @@ class ReleaseStateTests(unittest.TestCase):
                     release.validate_public_skill(
                         current, original.replace(example, "")
                     )
+
+    def test_stable_skill_rejects_old_minimum_and_missing_examples(self):
+        guide = MODULE_PATH.parents[4] / "skills/envup/SKILL.md"
+        public = guide.read_text(encoding="utf-8")
+        with self.assertRaisesRegex(release.FlowError, "1.0.0"):
+            release.validate_public_skill("1.0.0", public.replace("1.0.0", "0.7.0"))
+        for command in ("exec --env", "audit", "secret export", "secret import"):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(release.FlowError, command):
+                    release.validate_public_skill("1.0.0", public.replace(f"envup {command} ", ""))
 
     def test_source_drift_blocks_prepublication_record(self):
         state = self.state()
