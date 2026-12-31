@@ -243,7 +243,7 @@ envup audit --issues --json
 - `import SHELL PATH` imports supported literal assignments for `fish`, `bash`, or `zsh` without sourcing or executing the file. `--dry-run` previews the same parse and conflict checks without creating config, state, directories, or lock files; `--json` emits a structured plan or result.
 - `uninstall` removes envup-owned shell and platform integration and clears managed platform-session variables while preserving `config.toml`. Use `--dry-run` to preview. Restart the terminal afterward; running `sync` later reinstalls the preserved config.
 
-A failed operation returns a nonzero status, reports incomplete targets, and preserves recovery information. Inspect synchronization failures with `envup list --issues`, recover with `envup sync`, and finish incomplete removal with `envup uninstall`.
+Direct `unset` and login restoration retain pending shell removals until `sync` runs through an integrated shell. A failed operation returns a nonzero status, reports incomplete targets, and preserves recovery information. Inspect synchronization failures with `envup list --issues`, recover with `envup sync`, and finish incomplete removal with `envup uninstall`.
 
 ## Configuration
 

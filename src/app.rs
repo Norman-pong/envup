@@ -660,68 +660,11 @@ fn set(
     platform: &dyn Platform,
     shell_assisted: bool,
 ) -> Result<Outcome> {
-    validate_key(key)?;
     validate_value(value)?;
     if let Some(note) = note {
         validate_note(note)?;
     }
-    let executable = executable()?;
-    let _lock = store.lock()?;
-    let mut config = store.load_config()?;
-    let mut state = store.load_state()?;
-    platform.preflight(store.paths())?;
-    let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
-    let recovering = state.dirty;
-    let previous = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
-    config.variables.insert(key.to_owned(), value.to_owned());
-    if let Some(note) = note {
-        update_note(&mut config, &key, note);
-    }
-    store.save_config(&config)?;
-    let mut report = Report::default();
-    report
-        .successes
-        .push(format!("persistent config: {key} saved"));
-    record_result(
-        &mut report,
-        platform.name(),
-        "set",
-        &key,
-        platform.set(&key, value),
-    );
-    record_result(
-        &mut report,
-        platform.name(),
-        "install integration",
-        &key,
-        platform.install(&config, store.paths(), &executable, recovering),
-    );
-    complete_mutation_state(
-        &config,
-        &mut state,
-        &previous,
-        report.failures.is_empty(),
-        &key,
-        true,
-    );
-    record_result(
-        &mut report,
-        "envup",
-        "save recovery state",
-        &key,
-        store.save_state(&state),
-    );
-
-    if !report.failures.is_empty() {
-        return Err(partial_error(&key, report));
-    }
-    Ok(mutation_outcome(
-        format!("{key} set"),
-        platform,
-        shell_assisted,
-        &config,
-        &previous,
-    ))
+    change_global(key, Some(value), note, store, platform, shell_assisted)
 }
 
 fn set_note(key: &str, note: &str, store: &Store, platform: &dyn Platform) -> Result<Outcome> {
@@ -761,11 +704,22 @@ fn unset(
     platform: &dyn Platform,
     shell_assisted: bool,
 ) -> Result<Outcome> {
+    change_global(key, None, None, store, platform, shell_assisted)
+}
+
+fn change_global(
+    key: &str,
+    value: Option<&str>,
+    note: Option<&str>,
+    store: &Store,
+    platform: &dyn Platform,
+    shell_assisted: bool,
+) -> Result<Outcome> {
     validate_key(key)?;
     let executable = executable()?;
     let _lock = store.lock()?;
     let mut config = store.load_config()?;
-    if crate::config::lookup(&config.secrets, key).is_some() {
+    if value.is_none() && crate::config::lookup(&config.secrets, key).is_some() {
         return Err(Error::coded(
             "secret_conflict",
             "private variable; use `envup secret unset` to remove it or `envup sync` to finish migration",
@@ -775,22 +729,47 @@ fn unset(
     platform.preflight(store.paths())?;
     let key = canonical_key(&config, &state, key, platform.keys_are_case_insensitive());
     let recovering = state.dirty;
-    let previous = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
-    config.variables.remove(&key);
-    config.sensitive.remove(&key);
-    config.notes.remove(&key);
+    let mut previous =
+        managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
+    previous.insert(key.clone());
+    let action = if let Some(value) = value {
+        config.variables.insert(key.clone(), value.to_owned());
+        if let Some(note) = note {
+            update_note(&mut config, &key, note);
+        }
+        "set"
+    } else {
+        config.variables.remove(&key);
+        config.sensitive.remove(&key);
+        config.notes.remove(&key);
+        "unset"
+    };
+    config.validate()?;
+    if value.is_none() {
+        checkpoint(store, &mut state, &previous)?;
+    }
     store.save_config(&config)?;
     let mut report = Report::default();
     report
         .successes
         .push(format!("persistent config: {key} saved"));
-    record_result(
-        &mut report,
-        platform.name(),
-        "unset",
-        &key,
-        platform.unset(&key),
-    );
+    if value.is_some() {
+        record_result(
+            &mut report,
+            "envup",
+            "prepare recovery",
+            &key,
+            checkpoint(store, &mut state, &previous),
+        );
+        if !report.failures.is_empty() {
+            return Err(partial_error(&key, report));
+        }
+    }
+    let result = match value {
+        Some(value) => platform.set(&key, value),
+        None => platform.unset(&key),
+    };
+    record_result(&mut report, platform.name(), action, &key, result);
     record_result(
         &mut report,
         platform.name(),
@@ -798,32 +777,35 @@ fn unset(
         &key,
         platform.install(&config, store.paths(), &executable, recovering),
     );
-    complete_mutation_state(
-        &config,
-        &mut state,
-        &previous,
-        report.failures.is_empty(),
-        &key,
-        false,
-    );
-    record_result(
-        &mut report,
-        "envup",
-        "save recovery state",
-        &key,
-        store.save_state(&state),
-    );
-
+    if report.failures.is_empty() {
+        state.dirty = recovering;
+        if value.is_none() && shell_assisted {
+            state.managed_keys.remove(&key);
+        }
+        record_result(
+            &mut report,
+            "envup",
+            "save recovery state",
+            &key,
+            store.save_state(&state),
+        );
+    }
     if !report.failures.is_empty() {
         return Err(partial_error(&key, report));
     }
     Ok(mutation_outcome(
-        format!("{key} unset"),
+        format!("{key} {action}"),
         platform,
         shell_assisted,
         &config,
         &previous,
     ))
+}
+
+fn checkpoint(store: &Store, state: &mut State, keys: &BTreeSet<String>) -> Result<()> {
+    state.managed_keys.clone_from(keys);
+    state.dirty = true;
+    store.save_state(state)
 }
 
 fn sync(
@@ -848,6 +830,7 @@ fn sync_locked(
     platform.preflight(store.paths())?;
     let recovering = state.dirty;
     let previous = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
+    checkpoint(store, &mut state, &previous)?;
     let mut report = Report::default();
 
     for key in &previous {
@@ -879,23 +862,19 @@ fn sync_locked(
         );
     }
 
-    complete_sync_state(&config, &mut state, &previous, report.failures.is_empty());
-    if !shell_assisted {
-        state.managed_keys.extend(
-            previous
-                .iter()
-                .filter(|key| crate::config::lookup(&config.secrets, key).is_some())
-                .cloned(),
+    if report.failures.is_empty() {
+        state.dirty = recovering && !install;
+        if shell_assisted {
+            state.managed_keys = config.variables.keys().cloned().collect();
+        }
+        record_result(
+            &mut report,
+            "envup",
+            "save recovery state",
+            "sync",
+            store.save_state(&state),
         );
     }
-    record_result(
-        &mut report,
-        "envup",
-        "save recovery state",
-        "sync",
-        store.save_state(&state),
-    );
-
     if !report.failures.is_empty() {
         return Err(partial_error("sync", report));
     }
@@ -906,44 +885,6 @@ fn sync_locked(
         &config,
         &previous,
     ))
-}
-
-fn complete_mutation_state(
-    config: &Config,
-    state: &mut State,
-    previous: &BTreeSet<String>,
-    complete: bool,
-    key: &str,
-    insert: bool,
-) {
-    if complete {
-        state.managed_keys.clone_from(previous);
-        if insert {
-            state.managed_keys.insert(key.to_owned());
-        } else {
-            state.managed_keys.remove(key);
-        }
-    } else {
-        state.managed_keys.clone_from(previous);
-        state.managed_keys.extend(config.variables.keys().cloned());
-        state.dirty = true;
-    }
-}
-
-fn complete_sync_state(
-    config: &Config,
-    state: &mut State,
-    previous: &BTreeSet<String>,
-    complete: bool,
-) {
-    if complete {
-        state.managed_keys = config.variables.keys().cloned().collect();
-        state.dirty = false;
-    } else {
-        state.managed_keys.clone_from(previous);
-        state.managed_keys.extend(config.variables.keys().cloned());
-        state.dirty = true;
-    }
 }
 
 fn mutation_outcome(
@@ -964,7 +905,7 @@ fn mutation_outcome(
     Outcome {
         message,
         diagnostics: String::new(),
-        shell: Some(ShellSnapshot::new(config, previous)),
+        shell: shell_assisted.then(|| ShellSnapshot::new(config, previous)),
         exit_code: None,
     }
 }
@@ -1854,6 +1795,78 @@ pub(crate) mod tests {
                 .unwrap()
                 .variables
                 .contains_key("EDITOR")
+        );
+    }
+
+    #[test]
+    fn direct_unset_and_login_restore_preserve_pending_shell_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(tmp.path()));
+        let platform = FakePlatform::default();
+        execute(
+            set_command("LOCAL_ONLY", "fixture"),
+            &store,
+            &platform,
+            true,
+        )
+        .unwrap();
+        let removed = unset("LOCAL_ONLY", &store, &platform, false).unwrap();
+        assert!(removed.shell.is_none());
+        assert!(platform.get("LOCAL_ONLY").unwrap().is_none());
+        restore(&store, &platform).unwrap();
+        assert!(
+            execute(SYNC, &store, &platform, false)
+                .unwrap()
+                .shell
+                .is_none()
+        );
+        assert!(
+            store
+                .load_state()
+                .unwrap()
+                .managed_keys
+                .contains("LOCAL_ONLY")
+        );
+        let result = execute(SYNC, &store, &platform, true).unwrap();
+        assert!(result.shell.unwrap().unset.contains("LOCAL_ONLY"));
+        assert!(
+            !store
+                .load_state()
+                .unwrap()
+                .managed_keys
+                .contains("LOCAL_ONLY")
+        );
+    }
+
+    #[test]
+    fn explicitly_unsetting_a_session_only_key_recovers_after_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(tmp.path()));
+        let platform = FakePlatform::default();
+        platform.set("SESSION_ONLY", "fixture").unwrap();
+        platform.fail("unset");
+        assert!(unset("SESSION_ONLY", &store, &platform, true).is_err());
+        platform.failures.lock().unwrap().clear();
+        let result = execute(SYNC, &store, &platform, true).unwrap();
+        assert!(platform.get("SESSION_ONLY").unwrap().is_none());
+        assert!(result.shell.unwrap().unset.contains("SESSION_ONLY"));
+    }
+
+    #[test]
+    fn restore_does_not_clear_a_failed_integration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(Paths::from_root(tmp.path()));
+        let platform = FakePlatform::default();
+        platform.fail("install");
+        assert!(execute(set_command("MODE", "fixture"), &store, &platform, true).is_err());
+        platform.failures.lock().unwrap().clear();
+        restore(&store, &platform).unwrap();
+        assert!(store.load_state().unwrap().dirty);
+        execute(SYNC, &store, &platform, true).unwrap();
+        assert!(!store.load_state().unwrap().dirty);
+        assert_eq!(
+            platform.recovery_attempts.lock().unwrap().as_slice(),
+            &[false, true]
         );
     }
 
