@@ -6,7 +6,7 @@ envup applies global ordinary variables from `config.toml` to:
 
 | Platform | Immediate user session | Login persistence |
 | --- | --- | --- |
-| macOS | `launchctl setenv` / `unsetenv` | One user LaunchAgent |
+| macOS | `launchctl setenv` / `unsetenv` | User LaunchAgent |
 | Linux | `systemctl --user set-environment` / `unset-environment` | `environment.d` |
 | Windows | `HKCU\Environment` and a settings-change broadcast | Windows user registry |
 
@@ -318,7 +318,7 @@ Have the user supply private input directly. Never use environment dumps, `list`
 
 ### macOS
 
-`envup setup` or `envup sync` creates or updates `~/Library/LaunchAgents/com.zhimingcool.envup.plist`. The one-shot agent restores launchd variables at login. Existing applications may need to be restarted to inherit changed values.
+`envup setup` or `envup sync` creates or updates `~/Library/LaunchAgents/com.zhimingcool.envup.plist`. The one-shot agent restores launchd variables at login using the absolute configuration directory chosen at setup. A non-default directory uses a separate `com.zhimingcool.envup.custom.plist`. Only one custom directory can own that service at a time. Run `envup uninstall` with the original directory before switching. Both services share the same user session, so keep their global keys disjoint. Existing applications may need to be restarted to inherit changed values.
 
 ### Linux
 

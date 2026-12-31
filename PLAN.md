@@ -259,7 +259,7 @@ envup init powershell
 
 - 即时读取：`launchctl getenv`。
 - 即时设置与删除：`launchctl setenv`、`launchctl unsetenv`。
-- 登录恢复：单个 LaunchAgent 调用 envup 的内部恢复入口。
+- 登录恢复由 LaunchAgent 调用内部恢复入口，并固定配置目录的绝对路径。非默认目录单独使用 `com.zhimingcool.envup.custom`，拒绝替换其他目录的服务。默认和自定义服务仍共享会话变量，不能用来隔离同名全局键。
 - 安装与更新：校验已有服务归属，使用当前 launchd bootstrap/bootout 语义，避免重复加载。
 - 外部命令设置超时，标准输出和标准错误按敏感信息规则处理。
 

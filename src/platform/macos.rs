@@ -7,6 +7,68 @@ use crate::error::{Error, Result};
 use crate::platform::Platform;
 
 const LABEL: &str = "com.zhimingcool.envup";
+const CUSTOM_LABEL: &str = "com.zhimingcool.envup.custom";
+
+struct Agent {
+    label: &'static str,
+    path: PathBuf,
+    config: String,
+}
+
+impl Agent {
+    fn for_store(paths: &Paths) -> Result<Self> {
+        let base = paths.launch_agent_file();
+        let root = std::path::absolute(paths.root())
+            .map_err(|_| Error::Message("cannot resolve config directory".into()))?;
+        let regular = directories::BaseDirs::new()
+            .is_some_and(|dirs| root == dirs.home_dir().join(".config/envup"));
+        let label = if regular { LABEL } else { CUSTOM_LABEL };
+        let path = base.with_file_name(format!("{label}.plist"));
+        let config = root
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or_else(|| Error::Message("invalid LaunchAgent config directory".into()))?
+            .to_owned();
+        Ok(Self {
+            label,
+            path,
+            config,
+        })
+    }
+
+    fn owns_plist(&self, contents: &str) -> bool {
+        contents.contains(&format!("<string>{}</string>", self.label))
+            && contents.contains("<key>ProgramArguments</key>")
+            && contents.contains("<string>__restore</string>")
+            && (self.label == LABEL || contents.contains(&self.config_entry()))
+    }
+
+    fn config_entry(&self) -> String {
+        format!(
+            "<key>ENVUP_CONFIG_DIR</key>\n<string>{}</string>",
+            xml_escape(&self.config)
+        )
+    }
+
+    fn validate_file(&self) -> Result<()> {
+        if read_optional(&self.path)?.is_some_and(|text| !self.owns_plist(&text)) {
+            return Err(Error::Message(format!(
+                "refusing to change unmanaged LaunchAgent or a different config directory: {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn owns_service(&self, output: &str) -> bool {
+        loaded_service_is_managed(output)
+            && (self.label == LABEL
+                || output
+                    .lines()
+                    .any(|line| line.trim() == format!("ENVUP_CONFIG_DIR => {}", self.config)))
+    }
+}
+
 const DOMAIN_ENVIRONMENT_KEY: &str = "ENVUP_PREFLIGHT";
 
 pub struct MacOS;
@@ -23,7 +85,8 @@ impl Platform for MacOS {
         "launchd"
     }
 
-    fn preflight(&self, _paths: &Paths) -> Result<()> {
+    fn preflight(&self, paths: &Paths) -> Result<()> {
+        Agent::for_store(paths)?.validate_file()?;
         let output = run_output(
             "launchctl",
             ["getenv", DOMAIN_ENVIRONMENT_KEY],
@@ -100,33 +163,26 @@ impl Platform for MacOS {
         executable: &Path,
         recovering: bool,
     ) -> Result<()> {
-        let expected = expected_plist(executable)?;
-        let path = paths.launch_agent_file();
-        let existing = read_optional(&path)?;
-        if existing
-            .as_ref()
-            .is_some_and(|contents| !plist_is_managed(contents))
-        {
-            return Err(Error::Message(format!(
-                "refusing to overwrite unmanaged LaunchAgent {}",
-                path.display()
-            )));
-        }
+        let agent = Agent::for_store(paths)?;
+        let label = agent.label;
+        let expected = expected_plist(executable, &agent)?;
+        let path = &agent.path;
+        agent.validate_file()?;
 
         let uid = user_id()?;
-        let service = format!("gui/{uid}/{LABEL}");
+        let service = format!("gui/{uid}/{label}");
         let status = run_output("launchctl", ["print", &service], "inspect LaunchAgent")?;
         let loaded = status.status.success();
-        if existing.is_none() && loaded {
+        if loaded {
             let output = utf8_stdout(status, "launchctl", "inspect LaunchAgent")?;
-            if !loaded_service_is_managed(&output) {
+            if !agent.owns_service(&output) {
                 return Err(Error::Message(format!(
-                    "LaunchAgent {LABEL} is already loaded without a managed plist"
+                    "LaunchAgent {label} is already loaded without a managed plist"
                 )));
             }
         }
 
-        let changed = write_derived(&path, expected.as_bytes(), 0o644)?;
+        let changed = write_derived(path, expected.as_bytes(), 0o644)?;
         if loaded && (changed || recovering) {
             let output = run_output("launchctl", ["bootout", &service], "unload LaunchAgent")?;
             ensure_success(&output, "launchctl", "unload LaunchAgent")?;
@@ -150,10 +206,11 @@ impl Platform for MacOS {
         paths: &Paths,
         executable: &Path,
     ) -> Result<Option<String>> {
-        let expected = expected_plist(executable)?;
-        let path = paths.launch_agent_file();
-        match read_optional(&path)? {
-            Some(contents) if !plist_is_managed(&contents) => {
+        let agent = Agent::for_store(paths)?;
+        let label = agent.label;
+        let expected = expected_plist(executable, &agent)?;
+        match read_optional(&agent.path)? {
+            Some(contents) if !agent.owns_plist(&contents) => {
                 return Ok(Some("LaunchAgent is not managed by envup".to_owned()));
             }
             Some(contents) if contents != expected => {
@@ -166,10 +223,12 @@ impl Platform for MacOS {
         }
 
         let uid = user_id()?;
-        let service = format!("gui/{uid}/{LABEL}");
+        let service = format!("gui/{uid}/{label}");
         let output = run_output("launchctl", ["print", &service], "inspect LaunchAgent")?;
         if output.status.success() {
-            Ok(None)
+            let text = utf8_stdout(output, "launchctl", "inspect LaunchAgent")?;
+            Ok((!agent.owns_service(&text))
+                .then(|| "LaunchAgent belongs to a different configuration or executable".into()))
         } else {
             Ok(Some("LaunchAgent is not loaded".to_owned()))
         }
@@ -177,58 +236,49 @@ impl Platform for MacOS {
 }
 
 fn uninstall_plan(paths: &Paths) -> Result<UninstallPlan> {
-    let path = paths.launch_agent_file();
-    let existing = read_optional(&path)?;
-    if existing
-        .as_ref()
-        .is_some_and(|contents| !plist_is_managed(contents))
-    {
-        return Err(Error::Message(format!(
-            "refusing to remove unmanaged LaunchAgent {}",
-            path.display()
-        )));
-    }
-
+    let agent = Agent::for_store(paths)?;
+    let label = agent.label;
+    agent.validate_file()?;
+    let remove_plist = agent
+        .path
+        .try_exists()
+        .map_err(|_| Error::Message("cannot inspect LaunchAgent".into()))?;
     let uid = user_id()?;
-    let service = format!("gui/{uid}/{LABEL}");
+    let service = format!("gui/{uid}/{label}");
     let status = run_output("launchctl", ["print", &service], "inspect LaunchAgent")?;
     let loaded = status.status.success();
     if !loaded && !matches!(status.status.code(), Some(1 | 113)) {
         return Err(Error::Message(format!(
-            "cannot inspect LaunchAgent {LABEL}: exit status {:?}",
+            "cannot inspect LaunchAgent {label}: exit status {:?}",
             status.status.code()
         )));
     }
     if loaded {
         let output = utf8_stdout(status, "launchctl", "inspect LaunchAgent")?;
-        if !loaded_service_is_managed(&output) {
+        if !agent.owns_service(&output) {
             return Err(Error::Message(format!(
-                "refusing to unload unmanaged LaunchAgent {LABEL}"
+                "refusing to unload unmanaged LaunchAgent {label}"
             )));
         }
     }
     Ok(UninstallPlan {
-        path,
+        path: agent.path,
         service,
         loaded,
-        remove_plist: existing.is_some(),
+        remove_plist,
     })
 }
 
-fn expected_plist(executable: &Path) -> Result<String> {
+fn expected_plist(executable: &Path, agent: &Agent) -> Result<String> {
+    let label = agent.label;
+    let config = agent.config_entry();
     let executable = executable.to_str().ok_or_else(|| {
         Error::Message("the envup executable path must be valid UTF-8".to_owned())
     })?;
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>Label</key>\n<string>{LABEL}</string>\n<key>ProgramArguments</key>\n<array>\n<string>{}</string>\n<string>__restore</string>\n</array>\n<key>RunAtLoad</key>\n<true/>\n<key>LimitLoadToSessionType</key>\n<string>Aqua</string>\n</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>Label</key>\n<string>{label}</string>\n<key>ProgramArguments</key>\n<array>\n<string>{}</string>\n<string>__restore</string>\n</array>\n<key>EnvironmentVariables</key>\n<dict>\n{config}\n</dict>\n<key>RunAtLoad</key>\n<true/>\n<key>LimitLoadToSessionType</key>\n<string>Aqua</string>\n</dict>\n</plist>\n",
         xml_escape(executable)
     ))
-}
-
-fn plist_is_managed(contents: &str) -> bool {
-    contents.contains(&format!("<string>{LABEL}</string>"))
-        && contents.contains("<key>ProgramArguments</key>")
-        && contents.contains("<string>__restore</string>")
 }
 
 fn loaded_service_is_managed(contents: &str) -> bool {
@@ -363,10 +413,9 @@ mod tests {
 
     #[test]
     fn managed_plist_requires_envup_restore_entrypoint() {
-        let plist = expected_plist(Path::new("/usr/local/bin/envup")).unwrap();
-        assert!(plist_is_managed(&plist));
-        assert!(!plist_is_managed(
-            "<plist><string>__restore</string></plist>"
-        ));
+        let agent = Agent::for_store(&Paths::from_root("/tmp/example")).unwrap();
+        let plist = expected_plist(Path::new("/usr/local/bin/envup"), &agent).unwrap();
+        assert!(agent.owns_plist(&plist));
+        assert!(!agent.owns_plist("<plist><string>__restore</string></plist>"));
     }
 }

@@ -21,7 +21,7 @@ mod macos {
         fn new() -> Self {
             let directory = tempfile::tempdir().unwrap();
             let home = directory.path().join("home");
-            let config = directory.path().join("config");
+            let config = home.join(".config/envup");
             let bin = directory.path().join("bin");
             let log = directory.path().join("launchctl.log");
             let state = directory.path().join("loaded");
@@ -148,6 +148,45 @@ mod macos {
         let log = fs::read_to_string(&fixture.log).unwrap();
         assert_eq!(log.matches("bootout").count(), 1);
         assert_eq!(log.matches("bootstrap").count(), 2);
+    }
+
+    #[test]
+    fn custom_store_restarts_with_its_own_root_without_touching_default_service() {
+        let fixture = Fixture::new();
+        let regular = fixture
+            .home
+            .join("Library/LaunchAgents/com.zhimingcool.envup.plist");
+        let root = fixture.config.join("dev & test");
+        fs::create_dir_all(regular.parent().unwrap()).unwrap();
+        fs::write(&regular, "unrelated").unwrap();
+        fixture
+            .command()
+            .env("ENVUP_CONFIG_DIR", &root)
+            .arg("sync")
+            .assert()
+            .success();
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "unrelated");
+        let file = regular.with_file_name("com.zhimingcool.envup.custom.plist");
+        let plist = fs::read_to_string(&file).unwrap();
+        assert!(plist.contains("<key>ENVUP_CONFIG_DIR</key>"));
+        assert!(plist.contains("dev &amp; test"));
+        assert!(
+            !fs::read_to_string(&fixture.log)
+                .unwrap()
+                .lines()
+                .any(|s| s.ends_with("/com.zhimingcool.envup"))
+        );
+        assert!(plist.contains("<key>ENVUP_CONFIG_DIR</key>\n<string>"));
+        for args in [vec!["sync"], vec!["uninstall", "--shell", "fish"]] {
+            fixture
+                .command()
+                .env("ENVUP_CONFIG_DIR", fixture.config.join("different"))
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("different config directory"));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), plist);
     }
 
     #[test]
