@@ -1,8 +1,8 @@
 # envup
 
-Synchronize ordinary environment variables across shells and user sessions. Keep credentials in the system store and pass them only to a chosen command.
+Manage local environment variables and credentials from one CLI, for people and trusted agents. Use `envup set EDITOR nvim` without creating a project, or select a shared environment and pass specific credentials to one command. No envup server or cloud account is required.
 
-envup applies ordinary variables from `config.toml` to:
+envup applies global ordinary variables from `config.toml` to:
 
 | Platform | Immediate user session | Login persistence |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ cargo install --path .
 
 Rust `1.100.1` or a newer stable release is required.
 
-Check `envup --version`. The private credential, profile, audit, preview, and multi-format examples below require 0.6.0 or newer. While package managers still offer 0.5.0, use the source installation for these features. Existing version 1 configurations work without conversion. After adding secrets or profiles, use a compatible binary for all commands and restart shells with the updated integration.
+This source tree targets **0.7.0 (unreleased)**. Verify `envup --version` before using these examples. Package managers and the public skill may still target an earlier release. Use a matching binary and restart integrated shells after upgrading. The `profile` command becomes `env`, `exec --env` selects an environment, and one-command overrides use `--set KEY=VALUE`. Review imports and take a backup before switching versions. Avoid mixing binaries against the same directory.
 
 ## Agent Skill
 
@@ -75,7 +75,12 @@ Use `envup setup --dry-run` to inspect the selected startup file and platform ac
 
 Setup preserves existing startup contents, does not duplicate an existing integration, and uses atomic file replacement. Existing symbolic links are preserved. Unrecognized Fish integration files or damaged envup marker blocks are left unchanged and reported as errors.
 
-The shell integration registers dynamic Tab completion powered by `clap_complete`. Candidates come from the same Clap command definition used for parsing, so new commands and options do not require separate shell-specific completion tables. Hidden `init` and internal protocol commands are not offered as candidates. The `get` argument also completes managed variable names from `config.toml` without exposing values or notes. In Windows PowerShell 5.1, press Tab directly after a subcommand to list its options; an already-typed `-` is handled by PowerShell's own parameter-name completion before the custom completer runs.
+The shell integration registers dynamic Tab completion powered by `clap_complete`. Candidates come from the same Clap command definition used for parsing. Hidden `init` and internal protocol commands are not offered as candidates.
+
+- `get`, `status`, `unset`, and `secret migrate` complete ordinary variable names.
+- `secret status`, `secret unset`, `exec --secret`, and `exec --stdin-from` complete registered secret names.
+
+Completion reads names from `config.toml` without fetching credentials or displaying values, notes, or references. In Windows PowerShell 5.1, press Tab directly after a subcommand to list its options; an already-typed `-` is handled by PowerShell's own parameter-name completion before the custom completer runs.
 
 Restart your terminal after setup. A child process cannot update the environment of an already-running parent shell. Setup checks whether the current executable directory is present in `PATH` and prints a warning if it needs to be added.
 
@@ -129,21 +134,30 @@ envup sync
 
 ### Private credentials
 
-`set`, `set --stdin`, and `profile set` store **plaintext**. `[sensitive]` controls display only. Use the following commands for a reusable credential, replacing `program` with a trusted executable:
+`set`, `set --stdin`, and `set --env dev` store **plaintext**. `[sensitive]` controls display only. Use the following commands for a reusable credential, replacing `program` with a trusted executable:
 
 ```sh
 envup secret set API_TOKEN --confirm --rotate-after 90
-envup secret list --json
-envup secret status API_TOKEN --json
+envup secret list
+envup secret status API_TOKEN
 envup exec --secret API_TOKEN -- program
 envup exec --secret TOKEN=API_TOKEN -- program
 envup exec --stdin-from API_TOKEN -- program
 envup exec --prompt ONE_TIME_TOKEN -- program
 ```
 
-`secret set` hides terminal input. `--confirm` asks twice. For a protected pipe use `secret set API_TOKEN --stdin` alone; it removes one final LF or CRLF. Never put the value in an argument, a note, a reference, or shell history. Private values must be nonempty UTF-8 without NUL.
+`secret set` hides terminal input. `envup secret set API_TOKEN --generate` stores a random 24-character value without printing it. This also works for a login with `--username`. `--confirm` asks twice. For a protected pipe use `secret set API_TOKEN --stdin` alone; it removes one final LF or CRLF. Never put the value in an argument, a note, a reference, or shell history. Private values must be nonempty UTF-8 without NUL.
 
-envup writes and verifies a new entry in macOS Keychain, Linux Secret Service, or Windows Credential Manager before saving its reference. An unavailable store stops the operation. Only references, dates and optional non-secret notes go in `config.toml`. To rotate, repeat `secret set` with the desired metadata. `--expires YYYY-MM-DD` blocks use from that UTC date; `--rotate-after DAYS` sets a reminder. `secret list` shows reminders offline. `secret status` checks availability without displaying values, notes or reference paths.
+`secret set` keeps the value out of your shell and `envup list`. `get --reveal` only works for ordinary variables. Use `exec --secret API_TOKEN` to give a trusted program the `API_TOKEN` environment variable, or `--secret TOKEN=API_TOKEN` if it expects `TOKEN`.
+
+Read `STATUS` and `REMINDER` separately:
+
+- `secret list` works offline, so `STATUS` is `unchecked`. `secret status API_TOKEN` checks metadata for that name. For a local credential, `available` means the system store found the entry without reading the password.
+- `REMINDER` tracks expiration and rotation. `ok` means no reminder is due. A dash in `EXPIRES` or `ROTATE_ON` means that date is unset.
+
+Both commands support `--json` for scripts and omit values, notes, and reference paths.
+
+envup writes and verifies a new entry in macOS Keychain, Linux Secret Service, or Windows Credential Manager before saving its reference. An unavailable store stops the operation. The config stores references, policy, dates and optional non-secret notes. To rotate, repeat `secret set` with the desired metadata. `--expires YYYY-MM-DD` blocks use from that UTC date; `--rotate-after DAYS` sets a reminder.
 
 For a credential already managed elsewhere, link a **read-only** `op://vault/item/field` (1Password) or `bw://UUID` (Bitwarden item password). For example:
 
@@ -153,34 +167,68 @@ envup exec --secret BUILD_TOKEN -- program
 envup secret unset BUILD_TOKEN
 ```
 
-Linking does not verify access. Keep a trusted, authenticated `op` or `bw` executable on an absolute `PATH` entry. Only an explicit execution request runs the provider. Its raw output is preserved, including newlines. `secret unset` removes a local credential or unlinks an external one, leaving the provider's item intact. Remove any profile bindings first.
+Linking does not verify access. Keep a trusted, authenticated `op` or `bw` executable on an absolute `PATH` entry. Explicit use, display or copy can run the provider. Its raw output is preserved, including newlines. `secret unset` removes a local credential or unlinks an external one, leaving the provider's item intact. Remove any mappings with `envup env unset ENV/PROJECT TARGET` first.
 
 For an existing ordinary key, review `envup secret migrate API_TOKEN --dry-run`, then run `envup secret migrate API_TOKEN` in an integrated shell. It verifies storage before removing the ordinary value, note and display policy and clearing the managed session. Run `envup sync` in the integrated shell if session cleanup is pending. Rotate the original credential: history, backups and running processes can retain the old value. If credential deletion was interrupted, restore store access, run `envup secret cleanup` and check `envup secret list --json` for `cleanup_pending: false`. Uninstall preserves live bindings and requires pending credential cleanup to finish first.
 
-### One command and profiles
+For human access, `envup secret get API_TOKEN` and `envup secret copy API_TOKEN` require an interactive terminal and retyping the name. This confirms intent without authenticating identity. For logins, add `--username` to select the username. Screen capture and clipboard history can retain data. Clear them yourself. Display rejects control characters. Use `secret set KEY --manual` for a credential that must never go through `exec`. Manual credentials are included in explicit encrypted backups.
 
-Plain `exec` inherits the parent environment, applies ordinary variables and removes stale managed keys and registered private names. It never fetches credentials. `--secret TARGET=SOURCE` uses a registered name, `--stdin-from SOURCE` writes the stored bytes without appending a newline, and `--prompt TARGET` reads a one-time value without saving it. The program and its descendants can log or forward received values. Use a trusted executable and limit inheritance, especially when provider authentication is present in the parent.
+### Shared environments and projects
 
 ```sh
-envup profile create dev
-envup profile set dev MODE development
-envup profile bind dev TOKEN API_TOKEN
-envup profile show dev --json
-envup exec --profile dev --require MODE,TOKEN --dry-run --json -- program
-envup exec --clean --keep PATH --only EDITOR --profile dev --env MODE=test -- program
-envup profile create staging
-envup diff dev staging --json
-envup profile unset dev TOKEN
+envup set MODE development --env dev
+envup set PORT 4100 --env dev --project A
+envup get MODE --env dev --project A
+envup list --env dev --project A
+envup env show dev/A --json
+envup exec --env dev --project A --keep PATH --set PORT=4200 -- ./start
+envup unset PORT --env dev --project A
 ```
 
-`--only` selects global ordinary names. `--clean` starts empty, including no global variables unless selected with `--only`; `--keep` restores named parent variables with `--clean`. Profiles apply only when selected and include **all** their bindings. Profile variables override selected globals; `--env KEY=VALUE` overrides ordinary values for this run. Private target conflicts and missing `--require` names block launch. A dry run checks names and expiration without prompting, reading credentials, or starting the child.
+Scoped `set` creates the selected scope. Project values override the shared environment. Removing a local override exposes the inherited value again. Scoped changes never sync to your shell or user session. `env list` lists defined scopes, `env show` and `diff dev dev/A` inspect local definitions without values. Use `env create` for empty scopes and `env delete` to remove a single definition. Nothing switches automatically on directory changes.
 
-Use `profile list` and `profile delete NAME` to manage groups. `diff` compares profile entries by target and reports only `different`, `missing_left`, or `missing_right`. For credentials it compares registered names.
+Selecting `--env` starts the child with a clean environment. Use `--keep PATH,HOME` for specific inherited names, `--only EDITOR` to add selected global variables and `--set KEY=VALUE` for final ordinary overrides. Without a scope, `exec` inherits the parent and applies global variables unless you request `--clean`. `--require KEY,OTHER` checks final names. Use trusted programs and review their environment, including executable search paths.
 
-### Checks and synchronization
+### Shared logins and dedicated tokens
 
-- `check EDITOR --secret API_TOKEN --profile dev --json` checks configured names and credential metadata. Exit 3 means a requirement is missing, expired or unconfirmed. External access remains `unknown` when the CLI is present; the check does not run it.
-- `audit --json --fail-on-issues` reports possible plaintext credentials, expiration and rotation reminders, and pending cleanup. With this flag findings return 3. Heuristics can miss secrets.
+```sh
+envup secret set TEST_ACCOUNT --username test-user --env dev --confirm
+envup secret set A_TOKEN --env dev --confirm
+envup secret set B_TOKEN --env dev --confirm
+envup env bind dev/A API_KEY A_TOKEN
+envup env bind dev/B API_KEY B_TOKEN
+envup grant TEST_ACCOUNT --env dev --project A --agent alice
+envup grant TEST_ACCOUNT --env dev --project B --agent bob
+envup grant A_TOKEN --env dev --project A --agent alice
+envup grant B_TOKEN --env dev --project B --agent bob
+envup grants --json
+envup exec --env dev --project A --agent alice --use TEST_ACCOUNT --dry-run --json -- ./init-test-user
+envup exec --env dev --project A --agent alice --use API_KEY -- ./run-tests
+envup revoke TEST_ACCOUNT --env dev --project A --agent alice
+```
+
+Resource names are unique within one store. A login keeps the supplied username and hidden password together in the system store. The username argument may appear in shell history. Choose a non-sensitive username. For a login, `--use TEST_ACCOUNT` supplies `TEST_ACCOUNT_USERNAME` and `TEST_ACCOUNT_PASSWORD`. Direct `--secret` and `--stdin-from` select the password. The project handles account creation and login. Remove `--dry-run --json` to run the reviewed command.
+
+A binding maps a target name to a resource. Selecting a scope alone never fetches credentials. Repeat `--use` to request specific targets. It checks project mappings first, then environment mappings, then registered names. Direct `--secret` and `--stdin-from` use registered names. All three respect environment limits, manual policy, expiry and declared-agent grants. Revocation affects future requests. Restart or reauthenticate existing consumers separately.
+
+`--agent` declares a local label and requires an explicit environment, project and a grant for each credential. It cannot prove who invoked the CLI. An invocation without the label uses the local operator path. Anyone with the same OS account may change config, omit the label or access the underlying store. Use this workflow to reduce mistakes between trusted projects. The child can retain or forward values.
+
+For a staged password change, create a second resource such as `TEST_ACCOUNT_V2` and keep the first until both projects verify login. Use a neutral target such as `ACCOUNT` with `envup env bind dev/A ACCOUNT TEST_ACCOUNT_V2` and grant the new resource explicitly. Switch B separately. If B fails, check the project’s actual account state before retrying or rebinding to the first resource. Rebinding does not change the project’s password. Reusing the same resource name with `secret set` rotates it immediately for all future requests.
+
+### Activity and checks
+
+```sh
+envup audit --since 7d --limit 40
+envup audit --agent alice --resource A_TOKEN --action exec --json
+envup audit --issues --json
+```
+
+`audit.jsonl` records local CLI requests and outcomes for ordinary set/get/unset/list, changes to definitions and grants, credential operations, actual imports/exports, synchronization and child execution. It omits values, command arguments, reference paths and passphrases. A grant's target and the caller's declared label are separate fields. A start without a result leaves the outcome unknown. An emitted shell update does not prove the parent applied it. The log is editable locally and cannot observe outside reads or subsequent use. Previews and value-free diagnostics such as `status` and `secret list` do not append events.
+
+### Global synchronization and diagnostics
+
+- `check EDITOR --secret API_TOKEN --env dev --json` checks configured names and credential metadata. Exit 3 means a requirement is missing, expired or unconfirmed. External access remains `unknown` when the CLI is present; the check does not run it.
+- `audit --issues --json --fail-on-issues` reports possible plaintext credentials, expiration and rotation reminders, and pending cleanup. With this flag findings return 3. Heuristics can miss secrets.
 - `sync --dry-run --json` lists the names to set or remove and the planned integration work. It makes no changes and cannot confirm that a platform operation will succeed.
 - `setup` installs shell integration and performs the initial platform synchronization; `--dry-run` only previews the changes.
 - `set` writes the desired value and applies it to the current platform session. `--note TEXT` attaches a user note without changing value masking. Updating a value without `--note` preserves its note. `set KEY --note TEXT` changes only the note of an existing managed key, and `--note=` clears it, including through Windows PowerShell 5.1 argument passing. Notes contain no control characters.
@@ -221,23 +269,31 @@ Variable names must match `[A-Za-z_][A-Za-z0-9_]*`. Empty strings are valid valu
 
 ## Import, export and templates
 
-```bash
-envup export > backup.toml
-envup import toml backup.toml --dry-run
-envup export --format json > backup.json
-envup import json backup.json --merge --dry-run --json
-envup export --format dotenv > settings.env
-envup import dotenv settings.env --dry-run
-envup export --keys-only --format dotenv
-envup export --redacted --format json
-envup template postgres
+Use two local files to move between machines. Review ordinary values for platform-specific paths, executable settings and accidental plaintext credentials first. `--output` and encrypted export both refuse existing files. Without `--output` ordinary export writes to stdout.
+
+```sh
+envup export --output settings.toml
+envup secret export credentials.age
 ```
 
-Default exports contain **exact ordinary values**, including any sensitive plaintext. Protect redirected files. TOML and JSON retain display overrides and notes. JSON also accepts a flat string map on import. Dotenv transfers variable names and values only; envup parses literals without executing the file. All three exclude credentials, references, profiles and recovery state.
+Move the files privately, then on the destination run each preview before applying its changes.
 
-`--keys-only` leaves values blank. `--redacted` omits notes and masks flagged or suspected secrets even with `sensitive = false`; other values remain visible. Review before sharing. Both produce templates that import rejects. `template docker|github|openai|postgres|ssh` prints a built-in blank example without reading local values.
+```sh
+envup import toml settings.toml --dry-run --json
+envup import toml settings.toml
+envup secret import credentials.age --dry-run --json
+envup secret import credentials.age
+envup secret list --json
+envup sync --dry-run --json
+```
 
-Remove `--dry-run` to apply an import. By default it replaces `variables`, `sensitive`, and `notes` together, preserving local `[secrets]`, `[profiles]` and recovery state. Use `--merge` to keep local-only entries and reject conflicts; `--merge --force` overwrites ordinary conflicts. Neither can replace a private binding. Review `envup sync --dry-run` and run `envup sync` to apply changes and clear removed keys from the shell and session.
+- **Ordinary data**. TOML and JSON contain exact global values, display overrides, notes and ordinary environment/project definitions, including empty scopes. Dotenv transfers only global names and values. `export --format json` pairs with `import json FILE`. JSON also accepts a flat string map. Ordinary exports exclude private bindings, references, grants, OS identifiers, audit history and runtime state.
+- **Conflicts**. Ordinary imports merge by default, rejecting conflicts as a batch. `--merge --force` permits ordinary conflicts. `--replace` replaces the global ordinary set including metadata, removing absent keys. Scoped definitions still merge with conflict checks. Neither mode may replace private bindings. Review before applying. `sync` applies global changes and clears removed managed keys. Scoped variables only affect future selected commands.
+- **Credentials**. `secret export` uses age passphrase encryption for all native values, login records, policy, mappings and external references. External provider values stay with the provider. Use a separate strong passphrase of at least 12 characters and keep it apart from the file. Hidden prompts are the default. `--passphrase-stdin` requires a protected non-terminal pipe. The encrypted file limit is 32 MiB.
+- **Restore**. A credential preview decrypts and validates locally without calling the credential store. Existing credentials block import unless you explicitly add `--replace`. Replacing clears their local grants. A conflicting target mapping must be resolved separately. Review and grant access locally on the destination. External links require the corresponding provider there.
+- **Recovery**. The two files are applied independently. Credential restore writes and verifies fresh system entries before switching configuration. Check `secret list --json` and use `secret cleanup` for interrupted writes or deletions. Repeat the preview before retrying. Never copy `state.toml` or native IDs as a migration strategy.
+
+`export --keys-only` and `export --redacted` generate non-restorable global templates. Redaction drops notes and masks suspected or flagged secrets. Other ordinary values may remain visible. Review before sharing. `template docker|github|openai|postgres|ssh` prints a built-in blank example.
 
 ## Migrating from shell files
 
@@ -256,7 +312,7 @@ For Bash or Zsh, use `envup import bash PATH` or `envup import zsh PATH`. These 
 
 Use `status [KEY] --json` for zero-write inspection without values, notes, or lock-file creation. For private names, use `secret list --json` or `secret status KEY --json`. Prefer `import ... --dry-run --json` to parsing tables. JSON schemas are versioned. Error codes include `key_not_found`, `secret_not_found`, `secret_expired`, `import_conflict`, `invalid_import_config`, `unsupported_import_line`, and `partial_failure`.
 
-Have the user supply private input directly. Never use environment dumps, `list`, `get --reveal`, or `export` to diagnose credentials. `get --reveal` is limited to ordinary keys. Confirm the consumer and required access before using `exec --secret`, `--stdin-from`, or a profile with bindings.
+Have the user supply private input directly. Never use environment dumps, `list`, `get --reveal`, or `export` to diagnose credentials. `get --reveal` is limited to ordinary keys. Confirm the consumer and required access before using `exec --secret`, `--stdin-from`, or `--use`. Declare the agreed `--agent` label and request only the resources required for the task.
 
 ## Platform notes
 
