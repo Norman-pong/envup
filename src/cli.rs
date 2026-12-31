@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -102,7 +103,10 @@ pub enum Command {
     #[command(
         about = "Manage private variables for selected commands",
         arg_required_else_help = true,
-        after_help = "Secrets stay out of your shell and `envup list`. `get --reveal` only reads ordinary variables.
+        after_help = "Secrets are private by default. Only explicitly shared values enter the user session.
+Review with `envup secret share KEY --dry-run`. Use `envup secret unshare KEY` to withdraw.
+Sharing lets other applications and agents read a value without grants. Windows persists a plaintext registry copy.
+`get --reveal` only reads ordinary variables.
 
 Save, check, then run a trusted program:
   envup secret set API_TOKEN --confirm
@@ -430,15 +434,44 @@ fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
     }
     let store = Store::discover()?;
 
+    if std::io::stdout().is_terminal() {
+        return Err(Error::coded(
+            "shell_required",
+            "use the installed shell integration",
+        ));
+    }
     if args.len() == 1 {
         let _lock = store.lock()?;
         let config = store.load_config()?;
         let state = store.load_state()?;
-        let snapshot = startup_snapshot(
+        let mut snapshot = startup_snapshot(
             &config,
             &state,
             platform::native().keys_are_case_insensitive(),
         );
+        if !config.shares.is_empty() {
+            let event = crate::audit::shell_shares(&config);
+            let result = crate::audit::record(&store, Some(event), || {
+                let mut unavailable = false;
+                for key in config.shares.keys() {
+                    match crate::secret::resolve(&config, key, &crate::credential::Native) {
+                        Ok(value) => {
+                            snapshot.values.insert(key.clone(), value.to_string());
+                        }
+                        Err(_) => {
+                            snapshot.unset.insert(key.clone());
+                            unavailable = true;
+                        }
+                    }
+                }
+                Ok(app::Outcome::plain(String::new()).with_exit_code(i32::from(unavailable)))
+            })?;
+            if result.exit_code == Some(1) {
+                eprintln!(
+                    "warning: unavailable shared credentials cleared from this shell; unlock the credential store and run envup sync"
+                );
+            }
+        }
         write_shell_payload(kind, &snapshot, base64_encoded);
         return Ok(());
     }
@@ -467,11 +500,16 @@ fn run_shell(args: &[OsString], base64_encoded: bool) -> Result<()> {
         | Command::Unset { .. }
         | Command::Sync { .. }
         | Command::Secret {
-            command: SecretCommand::Migrate { .. },
+            command:
+                SecretCommand::Migrate { .. }
+                | SecretCommand::Share { .. }
+                | SecretCommand::Unshare { .. }
+                | SecretCommand::Set { .. }
+                | SecretCommand::Unset { .. },
         } => {}
         _ => {
             return Err(Error::Message(
-                "the shell protocol only supports set, unset, sync and secret migrate".to_owned(),
+                "the shell protocol only supports set, unset, sync and secret mutations".to_owned(),
             ));
         }
     }

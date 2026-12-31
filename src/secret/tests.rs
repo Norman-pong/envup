@@ -187,6 +187,10 @@ fn audit_tracks_session_and_credential_cleanup_independently_after_rotation() {
         let tx = transaction::Transaction {
             store: &store,
             backend: &vault,
+            delivery: session::Delivery {
+                platform: &FakePlatform::default(),
+                shell: true,
+            },
         };
         ordinary(&store, &platform);
         run(&store, migration(), &platform, false, &vault).unwrap();
@@ -251,6 +255,10 @@ fn interrupted_rotation_and_unset_never_delete_the_current_binding() {
     let tx = transaction::Transaction {
         store: &store,
         backend: &vault,
+        delivery: session::Delivery {
+            platform: &FakePlatform::default(),
+            shell: true,
+        },
     };
     tx.set("A", Metadata::default(), "fixture-initial").unwrap();
     vault.fail.set("verify");
@@ -302,6 +310,10 @@ fn inspections_and_expiration_never_resolve_the_password() {
     let tx = transaction::Transaction {
         store: &store,
         backend: &vault,
+        delivery: session::Delivery {
+            platform: &FakePlatform::default(),
+            shell: true,
+        },
     };
     let metadata = Metadata {
         note: Some("fixture-note".into()),
@@ -388,4 +400,162 @@ fn generated_login_keeps_the_pair_out_of_config_and_output() {
     for output in [result.message, toml::to_string(&config).unwrap()] {
         assert!(!output.contains(username) && !output.contains(password));
     }
+}
+
+#[test]
+fn shared_native_lifecycle_filters_reads_and_recovers_old_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let vault = Vault::default();
+    let platform = FakePlatform::default();
+    let new_tx = |shell| transaction::Transaction {
+        store: &store,
+        backend: &vault,
+        delivery: session::Delivery {
+            platform: &platform,
+            shell,
+        },
+    };
+    let tx = new_tx(true);
+    let key = "ENVUP_FICTION_SHARED";
+    tx.set(key, Metadata::default(), "fixture-first").unwrap();
+    tx.set(
+        "ENVUP_FICTION_PRIVATE",
+        Metadata::default(),
+        "fixture-other",
+    )
+    .unwrap();
+    let reads = vault.reads.get();
+    let preview = tx.sharing(key, true, true).unwrap();
+    assert!(preview.message.contains("Other applications"));
+    assert_eq!(vault.reads.get(), reads);
+    assert!(store.load_config().unwrap().shares.is_empty());
+    let result = tx.sharing_with(key, true, false, |_, _| Ok(())).unwrap();
+    assert_eq!(result.shell.unwrap().values[key], "fixture-first");
+    assert_eq!(platform.get(key).unwrap().unwrap(), "fixture-first");
+    assert!(platform.get("ENVUP_FICTION_PRIVATE").unwrap().is_none());
+    assert!(!result.message.contains("fixture"));
+    let reads = vault.reads.get();
+    let report = execute(
+        Command::Status {
+            key: Some(key.into()),
+            json: true,
+        },
+        &store,
+        &platform,
+        false,
+    )
+    .unwrap()
+    .message;
+    assert!(report.contains("\"session\":\"present\""));
+    assert!(!report.contains("fixture"));
+    let audit = crate::inspection::audit(&store, true, false)
+        .unwrap()
+        .message;
+    assert!(audit.contains("shared_session") && !audit.contains("session_cleanup_pending"));
+    assert_eq!(vault.reads.get(), reads);
+    let sync = |target: &dyn Platform, shell| {
+        let _lock = store.lock().unwrap();
+        crate::app::sync_locked(&store, target, shell, shell, &vault)
+    };
+    let failed = FakePlatform::default();
+    failed.set(key, "fixture-first").unwrap();
+    failed.fail("set");
+    let error = sync(&failed, true).unwrap_err();
+    assert!(!error.to_string().contains("fixture"));
+    assert!(failed.get(key).unwrap().is_none());
+    assert!(store.load_state().unwrap().dirty);
+    let first = sync(&platform, true).unwrap().shell.unwrap();
+    assert_eq!(first.values.len(), 1);
+    assert_eq!(first.values[key], "fixture-first");
+    assert_eq!(vault.reads.get(), reads + 2);
+    assert!(!store.load_state().unwrap().dirty);
+    let result = tx.set(key, Metadata::default(), "fixture-second").unwrap();
+    assert_eq!(result.shell.unwrap().values[key], "fixture-second");
+    assert_eq!(platform.get(key).unwrap().unwrap(), "fixture-second");
+    let login = FakePlatform::default();
+    sync(&login, false).unwrap();
+    assert_eq!(login.get(key).unwrap().unwrap(), "fixture-second");
+    let reads = vault.reads.get();
+    new_tx(false).sharing(key, false, false).unwrap();
+    assert!(platform.get(key).unwrap().is_none());
+    assert!(store.load_state().unwrap().managed_keys.contains(key));
+    sync(&login, false).unwrap();
+    assert!(login.get(key).unwrap().is_none());
+    assert!(
+        sync(&platform, true)
+            .unwrap()
+            .shell
+            .unwrap()
+            .unset
+            .contains(key)
+    );
+    assert_eq!(vault.reads.get(), reads);
+    assert!(store.load_config().unwrap().secrets.contains_key(key));
+    tx.sharing_with(key, true, false, |_, _| Ok(())).unwrap();
+    vault.fail.set("remove");
+    assert!(tx.unset(key).is_err());
+    assert!(platform.get(key).unwrap().is_none());
+    assert!(store.load_state().unwrap().managed_keys.contains(key));
+    vault.fail.set("");
+    tx.cleanup().unwrap();
+    assert!(
+        sync(&platform, true)
+            .unwrap()
+            .shell
+            .unwrap()
+            .unset
+            .contains(key)
+    );
+    assert!(!store.load_config().unwrap().secrets.contains_key(key));
+    for path in [store.paths().config_file(), store.paths().state_file()] {
+        assert!(!std::fs::read_to_string(path).unwrap().contains("fixture"));
+    }
+}
+
+#[test]
+fn changed_consent_and_failed_unshare_never_reactivate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Paths::from_root(tmp.path()));
+    let vault = Vault::default();
+    let platform = FakePlatform::default();
+    let tx = transaction::Transaction {
+        store: &store,
+        backend: &vault,
+        delivery: session::Delivery {
+            platform: &platform,
+            shell: true,
+        },
+    };
+    let key = "ENVUP_FICTION_CONFIRM";
+    tx.set(key, Metadata::default(), "fixture-one").unwrap();
+    let change = tx.sharing_with(key, true, false, |_, _| {
+        tx.set(key, Metadata::default(), "fixture-two").map(|_| ())
+    });
+    assert_eq!(change.unwrap_err().code(), "binding_changed");
+    assert!(store.load_config().unwrap().shares.is_empty());
+    tx.sharing_with(key, true, false, |_, _| Ok(())).unwrap();
+    platform.fail("unset");
+    let reads = vault.reads.get();
+    assert_eq!(
+        tx.sharing(key, false, false).unwrap_err().code(),
+        "partial_failure"
+    );
+    assert!(store.load_config().unwrap().shares.is_empty());
+    assert!(store.load_state().unwrap().dirty);
+    let repaired = FakePlatform::default();
+    repaired.set(key, "fixture-two").unwrap();
+    let outcome = execute(
+        Command::Sync {
+            dry_run: false,
+            json: false,
+        },
+        &store,
+        &repaired,
+        true,
+    )
+    .unwrap();
+    assert!(outcome.shell.unwrap().unset.contains(key));
+    assert!(repaired.get(key).unwrap().is_none());
+    assert_eq!(vault.reads.get(), reads);
 }

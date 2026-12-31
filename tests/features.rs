@@ -106,7 +106,7 @@ rotate_on='1999-12-01'
         assert_eq!(
             json["secrets"][0],
             serde_json::json!({
-                "key":"DEMO","kind":"value","environment":null,"manual":false,"provider": "1password", "status": status,
+                "key":"DEMO","kind":"value","shared":null,"environment":null,"manual":false,"provider": "1password", "status": status,
                 "reminder": "ok", "expires": null, "rotate_on": null
             })
         );

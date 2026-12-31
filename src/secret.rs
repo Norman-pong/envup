@@ -13,6 +13,7 @@ use crate::credential::{self, Backend};
 use crate::error::{Error, Result};
 use crate::platform::Platform;
 
+pub(crate) mod session;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transaction;
@@ -105,6 +106,20 @@ pub enum SecretCommand {
         dry_run: bool,
         #[command(flatten)]
         metadata: Metadata,
+    },
+    #[command(about = "Confirm sharing one native credential with the entire user session")]
+    Share {
+        #[arg(add = clap_complete::ArgValueCandidates::new(secret_candidates))]
+        key: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(about = "Withdraw session sharing without deleting the credential")]
+    Unshare {
+        #[arg(add = clap_complete::ArgValueCandidates::new(secret_candidates))]
+        key: String,
+        #[arg(long)]
+        dry_run: bool,
     },
     #[command(about = "Retry pending credential deletions after an interrupted operation")]
     Cleanup,
@@ -355,10 +370,11 @@ fn inspect(
         };
         let status = backend.map_or("unchecked", |b| availability(binding, b));
         let reminder = reminder(binding)?;
+        let shared = config.shares.get(key);
         let kind = if binding.login { "login" } else { "value" };
         if json {
             entries.push(serde_json::json!({
-                "key": key, "kind":kind, "environment":binding.environment,"manual":binding.manual,"provider": provider, "status": status, "reminder": reminder,
+                "key": key, "kind":kind, "shared":shared, "environment":binding.environment,"manual":binding.manual,"provider": provider, "status": status, "reminder": reminder,
                 "expires": binding.expires, "rotate_on": binding.rotate_on,
             }));
         } else {
@@ -366,7 +382,14 @@ fn inspect(
                 key.clone(),
                 kind.to_owned(),
                 binding.environment.as_deref().unwrap_or("*").to_owned(),
-                if binding.manual { "manual" } else { "explicit" }.to_owned(),
+                if shared.is_some() {
+                    "shared"
+                } else if binding.manual {
+                    "manual"
+                } else {
+                    "explicit"
+                }
+                .to_owned(),
                 provider.to_owned(),
                 status.to_owned(),
                 reminder.to_owned(),
@@ -411,7 +434,14 @@ pub(crate) fn run(
     backend: &dyn Backend,
 ) -> Result<Outcome> {
     use SecretCommand::*;
-    let transaction = transaction::Transaction { store, backend };
+    let transaction = transaction::Transaction {
+        store,
+        backend,
+        delivery: session::Delivery {
+            platform,
+            shell: shell_assisted,
+        },
+    };
     match command {
         List { json } => inspect(store, None, json, None),
         Status { key, json } => inspect(store, key, json, Some(backend)),
@@ -451,6 +481,8 @@ pub(crate) fn run(
             credential::validate_external(&reference)?;
             transaction.link(&key, metadata.binding(reference)?)
         }
+        Share { key, dry_run } => transaction.sharing(&key, true, dry_run),
+        Unshare { key, dry_run } => transaction.sharing(&key, false, dry_run),
         Unset { key } => transaction.unset(&key),
         Cleanup => transaction.cleanup(),
         Migrate {

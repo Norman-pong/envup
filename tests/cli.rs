@@ -891,3 +891,38 @@ fn base64_shell_protocol_is_powershell_only() {
         .failure()
         .stderr(predicate::str::contains("only supported for PowerShell"));
 }
+
+#[test]
+fn share_preview_and_noninteractive_denial_leave_policy_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cfg =
+        "version=1\n[secrets.FIXTURE_TOKEN]\nsource='native:11111111111111111111111111111111'\n";
+    fs::write(root.join("config.toml"), cfg).unwrap();
+    for mode in ["share", "unshare"] {
+        envup()
+            .env("ENVUP_CONFIG_DIR", root)
+            .args(["secret", mode, "FIXTURE_TOKEN", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("native:").not());
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    envup()
+        .env("ENVUP_CONFIG_DIR", root)
+        .args(["secret", "share", "FIXTURE_TOKEN"])
+        .write_stdin("FIXTURE_TOKEN\nREGISTRY\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interactive terminal"));
+    assert_eq!(fs::read_to_string(root.join("config.toml")).unwrap(), cfg);
+    assert!(!root.join("state.toml").exists());
+    envup()
+        .env("ENVUP_CONFIG_DIR", root)
+        .args(["audit", "--resource", "FIXTURE_TOKEN", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("secret.share"))
+        .stdout(predicate::str::contains("terminal_required"))
+        .stdout(predicate::str::contains("native:").not());
+}

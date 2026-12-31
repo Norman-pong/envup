@@ -55,7 +55,14 @@ impl ShellSnapshot {
         Self {
             values: config.variables.clone(),
             unset: previous_keys
-                .difference(&config.variables.keys().cloned().collect())
+                .difference(
+                    &config
+                        .variables
+                        .keys()
+                        .chain(config.shares.keys())
+                        .cloned()
+                        .collect(),
+                )
                 .cloned()
                 .collect(),
         }
@@ -156,7 +163,7 @@ fi
 "#;
 
 const FISH: &str = r#"function envup
-    if test "$argv[1]" = sync; or test "$argv[1]" = secret -a "$argv[2]" = migrate
+    if test "$argv[1]" = sync; or begin; test "$argv[1]" = secret; and contains -- "$argv[2]" migrate share unshare set unset; end
         if contains -- --dry-run $argv
             command envup $argv
             return $status
@@ -183,7 +190,7 @@ end
 
 const BASH: &str = r#"envup() {
     case "${1-}:${2-}" in
-        set:*|unset:*|sync:*|secret:migrate)
+        set:*|unset:*|sync:*|secret:migrate|secret:share|secret:unshare|secret:set|secret:unset)
             if [ "$1" = sync ] || [ "$1" = secret ]; then
                 local envup_arg
                 for envup_arg in "$@"; do
@@ -224,7 +231,7 @@ fi
 
 const ZSH: &str = r#"envup() {
     case "${1-}:${2-}" in
-        set:*|unset:*|sync:*|secret:migrate)
+        set:*|unset:*|sync:*|secret:migrate|secret:share|secret:unshare|secret:set|secret:unset)
             if [ "$1" = sync ] || [ "$1" = secret ]; then
                 local envup_arg
                 for envup_arg in "$@"; do
@@ -302,8 +309,8 @@ namespace Zhimingcool.Envup {
 Remove-Variable envupNativeType, envupNativeSource -ErrorAction SilentlyContinue
 function envup {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    $envupMigrate = $args.Count -ge 2 -and $args[0] -eq 'secret' -and $args[1] -eq 'migrate'
-    if ($args.Count -gt 0 -and ($args[0] -in @('set', 'unset') -or (($args[0] -eq 'sync' -or $envupMigrate) -and -not ($args -ccontains '--dry-run')))) {
+    $envupSecret = $args.Count -ge 2 -and $args[0] -eq 'secret' -and $args[1] -in @('migrate', 'share', 'unshare', 'set', 'unset')
+    if ($args.Count -gt 0 -and ($args[0] -in @('set', 'unset') -or (($args[0] -eq 'sync' -or $envupSecret) -and -not ($args -ccontains '--dry-run')))) {
         $envupCommand = (Get-Command envup -CommandType Application | Select-Object -First 1).Source
         if ($args[0] -eq 'set' -and $args.Count -eq 4 -and $args[2] -ceq '--' -and $null -ne $args[3] -and $args[1] -match '^[A-Za-z_][A-Za-z0-9_]*$') {
             $envupOutput = $args[3] | & $envupCommand __shell-base64 powershell set $args[1] --stdin
@@ -350,7 +357,7 @@ function envup {
             } else {
                 $envupOutput = & $envupCommand __shell-base64 powershell set $args[1] @envupSetArguments
             }
-        } elseif ($args[0] -eq 'set' -and ($args -ccontains '--stdin') -and $MyInvocation.ExpectingInput) {
+        } elseif (($args[0] -eq 'set' -or $envupSecret) -and ($args -ccontains '--stdin') -and $MyInvocation.ExpectingInput) {
             $envupOutput = $input | & $envupCommand __shell-base64 powershell @args
         } else {
             $envupOutput = & $envupCommand __shell-base64 powershell @args

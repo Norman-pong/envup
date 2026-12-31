@@ -374,7 +374,7 @@ impl State {
 
 fn managed_keys(config: &Config, state: &State) -> BTreeSet<String> {
     let mut keys = state.managed_keys.clone();
-    keys.extend(config.variables.keys().cloned());
+    keys.extend(config.variables.keys().chain(config.shares.keys()).cloned());
     keys
 }
 
@@ -391,7 +391,7 @@ pub(crate) fn managed_keys_for_platform(
     let mut canonical = BTreeMap::new();
     for key in keys {
         let normalized = key.to_ascii_lowercase();
-        if config.variables.contains_key(&key) {
+        if config.variables.contains_key(&key) || config.shares.contains_key(&key) {
             canonical.insert(normalized, key);
         } else {
             canonical.entry(normalized).or_insert(key);

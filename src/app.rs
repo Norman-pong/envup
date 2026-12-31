@@ -628,7 +628,7 @@ fn setup_with_context(
     let _lock = store.lock()?;
     let installation = setup::install_shell(context, kind, false)?;
     let integration = installation.summary();
-    let outcome = match sync_locked(store, platform, false, true) {
+    let outcome = match sync_locked(store, platform, false, true, &crate::credential::Native) {
         Ok(outcome) => outcome,
         Err(error) => {
             return Err(Error::Message(format!(
@@ -815,14 +815,21 @@ fn sync(
     install: bool,
 ) -> Result<Outcome> {
     let _lock = store.lock()?;
-    sync_locked(store, platform, shell_assisted, install)
+    sync_locked(
+        store,
+        platform,
+        shell_assisted,
+        install,
+        &crate::credential::Native,
+    )
 }
 
-fn sync_locked(
+pub(crate) fn sync_locked(
     store: &Store,
     platform: &dyn Platform,
     shell_assisted: bool,
     install: bool,
+    backend: &dyn crate::credential::Backend,
 ) -> Result<Outcome> {
     let executable = executable()?;
     let config = store.load_config()?;
@@ -833,7 +840,18 @@ fn sync_locked(
     checkpoint(store, &mut state, &previous)?;
     let mut report = Report::default();
 
+    let mut shared = std::collections::BTreeMap::new();
     for key in &previous {
+        if config.shares.contains_key(key) {
+            let result =
+                crate::secret::session::project(&config, key, backend, platform).map(|value| {
+                    if shell_assisted {
+                        shared.insert(key.clone(), value.to_string());
+                    }
+                });
+            record_result(&mut report, platform.name(), "share", key, result);
+            continue;
+        }
         match config.variables.get(key) {
             Some(value) => record_result(
                 &mut report,
@@ -865,7 +883,12 @@ fn sync_locked(
     if report.failures.is_empty() {
         state.dirty = recovering && !install;
         if shell_assisted {
-            state.managed_keys = config.variables.keys().cloned().collect();
+            state.managed_keys = config
+                .variables
+                .keys()
+                .chain(config.shares.keys())
+                .cloned()
+                .collect();
         }
         record_result(
             &mut report,
@@ -878,13 +901,20 @@ fn sync_locked(
     if !report.failures.is_empty() {
         return Err(partial_error("sync", report));
     }
-    Ok(mutation_outcome(
-        format!("{} variables synchronized", config.variables.len()),
+    let mut outcome = mutation_outcome(
+        format!(
+            "{} variables synchronized",
+            config.variables.len() + config.shares.len()
+        ),
         platform,
         shell_assisted,
         &config,
         &previous,
-    ))
+    );
+    if let Some(shell) = &mut outcome.shell {
+        shell.values.extend(shared);
+    }
+    Ok(outcome)
 }
 
 fn mutation_outcome(
@@ -1004,8 +1034,24 @@ fn status_entry(
 ) -> StatusEntry {
     let desired = config.variables.get(&key);
     let process = std::env::var_os(&key);
-    let process_status = match_status(desired.map(String::as_str), process.as_deref());
+    let shared = config.shares.contains_key(&key);
+    let mut process_status = match_status(desired.map(String::as_str), process.as_deref());
     let (session_status, session_error) = match platform.get(&key) {
+        Ok(actual) if shared => {
+            process_status = match (process.as_deref(), actual.as_deref()) {
+                (None, _) => "missing",
+                (Some(p), Some(s)) if p != OsStr::new(s) => "different",
+                _ => "present",
+            };
+            (
+                if actual.is_some() {
+                    "present"
+                } else {
+                    "missing"
+                },
+                None,
+            )
+        }
         Ok(actual) => (
             match_status(
                 desired.map(String::as_str),
@@ -1015,7 +1061,7 @@ fn status_entry(
         ),
         Err(error) => ("unknown", Some(error.to_string())),
     };
-    let config_present = desired.is_some();
+    let config_present = desired.is_some() || shared;
     let state_managed = if platform.keys_are_case_insensitive() {
         state
             .managed_keys
@@ -1025,8 +1071,8 @@ fn status_entry(
         state.managed_keys.contains(&key)
     };
     let pending = state_managed != config_present;
-    let issue = process_status != "ok" && process_status != "cleared"
-        || session_status != "ok" && session_status != "cleared"
+    let issue = !matches!(process_status, "ok" | "cleared" | "present")
+        || !matches!(session_status, "ok" | "cleared" | "present")
         || pending;
     StatusEntry {
         key,
@@ -1096,6 +1142,7 @@ fn status_snapshot(
             .map(|entry| {
                 serde_json::json!({
                     "key": entry.key,
+                    "shared": config.shares.get(&entry.key),
                     "config": if entry.config_present { "present" } else { "absent" },
                     "process": entry.process,
                     "session": entry.session,
@@ -1183,16 +1230,17 @@ fn list(
         }
         entries.push(ListEntry {
             key: key.clone(),
-            value: display_value(&config, key),
+            value: if config.shares.contains_key(key) {
+                "<shared>".into()
+            } else {
+                display_value(&config, key)
+            },
             shell: status.process.to_owned(),
             session: status.session.to_owned(),
             note: config.notes.get(key).cloned().unwrap_or_default(),
             diagnostics,
-            sensitive: crate::redact::is_sensitive(
-                &config,
-                key,
-                desired.map_or("", String::as_str),
-            ),
+            sensitive: config.shares.contains_key(key)
+                || crate::redact::is_sensitive(&config, key, desired.map_or("", String::as_str)),
             empty: desired.is_some_and(String::is_empty),
             issue: status.issue,
         });

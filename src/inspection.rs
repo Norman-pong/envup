@@ -128,7 +128,9 @@ pub(crate) fn audit(store: &Store, json_output: bool, fail_on_issues: bool) -> R
         if reminder != "ok" {
             record(None, Some(key), reminder);
         }
-        if state
+        if config.shares.contains_key(key) {
+            record(None, Some(key), "shared_session");
+        } else if state
             .managed_keys
             .iter()
             .any(|name| normalized(name) == normalized(key))
@@ -157,13 +159,13 @@ pub(crate) fn sync_preview(
     let keys = managed_keys_for_platform(&config, &state, platform.keys_are_case_insensitive());
     let (set, unset): (Vec<_>, Vec<_>) = keys
         .into_iter()
-        .partition(|key| config.variables.contains_key(key));
+        .partition(|key| config.variables.contains_key(key) || config.shares.contains_key(key));
     let session = platform.name();
     let message = if json_output {
         format!(
             "{}\n",
             json!({
-                "schema": 1, "dry_run": true, "session": session, "set": set, "unset": unset,
+                "schema": 1, "dry_run": true, "session": session, "set": set, "unset": unset, "shares": config.shares,
                 "install_integration": true, "recovery_pending": state.dirty
             })
         )

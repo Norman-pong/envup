@@ -109,6 +109,20 @@ pub(crate) fn request(cmd: &Command) -> Option<Request> {
                 keys.push(key);
                 "secret.migrate"
             }
+            SecretCommand::Share {
+                key,
+                dry_run: false,
+            } => {
+                keys.push(key);
+                "secret.share"
+            }
+            SecretCommand::Unshare {
+                key,
+                dry_run: false,
+            } => {
+                keys.push(key);
+                "secret.unshare"
+            }
             SecretCommand::Cleanup => "secret.cleanup",
             SecretCommand::Export(_) => "secret.export",
             SecretCommand::Import(args) if !args.dry_run => "secret.import",
@@ -221,6 +235,14 @@ pub(crate) fn execution(
             .filter(|a| crate::profile::validate_label(a).is_ok()),
         ..Default::default()
     })
+}
+
+pub(crate) fn shell_shares(config: &crate::config::Config) -> Request {
+    Request {
+        action: "shell.share".into(),
+        resources: config.shares.keys().cloned().collect(),
+        ..Default::default()
+    }
 }
 
 pub(crate) fn login_restore() -> Request {

@@ -25,6 +25,9 @@ pub trait Platform {
     fn preflight(&self, paths: &Paths) -> Result<()>;
     fn get(&self, key: &str) -> Result<Option<String>>;
     fn set(&self, key: &str, value: &str) -> Result<()>;
+    fn share(&self, key: &str, value: &str) -> Result<()> {
+        self.set(key, value)
+    }
     fn unset(&self, key: &str) -> Result<()>;
     fn validate_uninstall(&self, paths: &Paths) -> Result<()>;
     fn uninstall(&self, paths: &Paths) -> Result<()>;

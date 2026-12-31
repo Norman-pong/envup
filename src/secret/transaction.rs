@@ -16,6 +16,7 @@ const HISTORY: &str =
 pub(super) struct Transaction<'a> {
     pub(super) store: &'a Store,
     pub(super) backend: &'a dyn Backend,
+    pub(super) delivery: super::session::Delivery<'a>,
 }
 
 pub(crate) fn fresh_id() -> Result<String> {
@@ -104,7 +105,12 @@ impl Transaction<'_> {
         }
         config.validate()?;
         self.store_verified(&mut state, &config, &key, value)?;
-        self.store.save_config(&config).map_err(|_| unconfirmed())?;
+        let outcome = if config.shares.contains_key(&key) {
+            self.save_projection(&config, &mut state, &key)?
+        } else {
+            self.store.save_config(&config).map_err(|_| unconfirmed())?;
+            Outcome::plain(format!("{key} saved to the system credential store.\n"))
+        };
         state.credential_cleanup.remove(&id);
         if let Some(previous) = previous {
             self.backend
@@ -115,9 +121,7 @@ impl Transaction<'_> {
         self.store
             .save_state(&state)
             .map_err(|_| cleanup_pending())?;
-        Ok(Outcome::plain(format!(
-            "{key} saved to the system credential store.\n"
-        )))
+        Ok(outcome)
     }
 
     fn store_verified(
@@ -176,11 +180,17 @@ impl Transaction<'_> {
             ));
         }
         config.grants.retain(|g| g.resource != name);
+        let mut outcome = Outcome::plain(format!("{name} removed.\n"));
+        let shared = config.shares.remove(&name).is_some();
         let binding = config.secrets.remove(&name).expect("validated binding");
         if let Some(id) = binding.source.strip_prefix("native:") {
             state.credential_cleanup.insert(id.to_owned());
-            self.store.save_state(&state)?;
-            self.store.save_config(&config).map_err(|_| unconfirmed())?;
+            if shared {
+                outcome = self.save_projection(&config, &mut state, &name)?;
+            } else {
+                self.store.save_state(&state)?;
+                self.store.save_config(&config).map_err(|_| unconfirmed())?;
+            }
             self.backend.remove(id).map_err(|_| cleanup_pending())?;
             state.credential_cleanup.remove(id);
             self.store
@@ -189,7 +199,7 @@ impl Transaction<'_> {
         } else {
             self.store.save_config(&config)?;
         }
-        Ok(Outcome::plain(format!("{name} removed.\n")))
+        Ok(outcome)
     }
 
     pub(super) fn cleanup(&self) -> Result<Outcome> {
