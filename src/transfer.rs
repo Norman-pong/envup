@@ -288,6 +288,12 @@ fn plan(mut config: Config, archive: &Archive, replace: bool) -> Result<RestoreP
             secret::validate_record(&item, value).map_err(|_| invalid())?;
         }
         config.ensure_environment(&item);
+        if replace && config.shares.contains_key(&name) {
+            return Err(Error::coded(
+                "share_conflict",
+                format!("unshare {name} locally before replacing its credential"),
+            ));
+        }
         if let Some(old) = config.secrets.insert(name.clone(), item) {
             if !replace {
                 conflicts.push(name.clone());

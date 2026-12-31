@@ -253,7 +253,8 @@ fn parse_config_file(path: &Path) -> Result<Config> {
             ),
         )
     })?;
-    if !config.secrets.is_empty()
+    if !config.shares.is_empty()
+        || !config.secrets.is_empty()
         || !config.grants.is_empty()
         || config.profiles.values().any(|p| !p.secrets.is_empty())
     {
@@ -374,6 +375,7 @@ fn apply_import_config(
         secrets: current.secrets.clone(),
         profiles: current.profiles.clone(),
         grants: current.grants.clone(),
+        shares: current.shares.clone(),
         ..imported.clone()
     }
 }

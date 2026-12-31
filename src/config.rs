@@ -98,6 +98,28 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub grants: BTreeSet<crate::scope::Grant>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shares: BTreeMap<String, ShareTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareTarget {
+    Launchd,
+    Systemd,
+    WindowsPlaintextRegistry,
+}
+
+impl ShareTarget {
+    pub fn local() -> Self {
+        if cfg!(windows) {
+            Self::WindowsPlaintextRegistry
+        } else if cfg!(target_os = "macos") {
+            Self::Launchd
+        } else {
+            Self::Systemd
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +181,7 @@ impl Default for Config {
             secrets: BTreeMap::new(),
             profiles: BTreeMap::new(),
             grants: BTreeSet::new(),
+            shares: BTreeMap::new(),
         }
     }
 }
@@ -196,7 +219,8 @@ impl Config {
     }
 
     pub(crate) fn validate_portable(&self) -> Result<()> {
-        if !self.grants.is_empty()
+        if !self.shares.is_empty()
+            || !self.grants.is_empty()
             || !self.secrets.is_empty()
             || self
                 .profiles
@@ -264,6 +288,22 @@ impl Config {
         }
         for (name, profile) in &self.profiles {
             crate::profile::validate(name, profile, self)?;
+        }
+        for (name, target) in &self.shares {
+            if *target != ShareTarget::local()
+                || !self.secrets.get(name).is_some_and(|s| {
+                    s.source.starts_with("native:")
+                        && !s.login
+                        && !s.manual
+                        && s.environment.is_none()
+                        && s.expires.is_none()
+                })
+            {
+                return Err(Error::coded(
+                    "share_conflict",
+                    "session sharing requires a local unrestricted, non-expiring native value and consent for this platform; unshare before changing policy",
+                ));
+            }
         }
         for grant in &self.grants {
             grant.validate(self)?;

@@ -398,3 +398,39 @@ fiction-line-2'"#;
     bind("B", "NEXT_ACCOUNT");
     assert_eq!(use_login("B", new), 0);
 }
+
+#[test]
+fn sharing_is_local_and_cannot_be_inherited_by_a_replacement() {
+    let (mut cfg, vault) = source();
+    cfg.secrets.get_mut("A_TOKEN").unwrap().environment = None;
+    cfg.shares
+        .insert("A_TOKEN".into(), crate::config::ShareTarget::local());
+    cfg.validate().unwrap();
+    assert!(cfg.portable().shares.is_empty());
+    let archive = collect(&cfg, &vault).unwrap();
+    assert!(
+        plan(Config::default(), &archive, false)
+            .unwrap()
+            .config
+            .shares
+            .is_empty()
+    );
+    assert!(plan(cfg.clone(), &archive, true).is_err());
+    for key in ["TEST_ACCOUNT", "REFERENCE", "MISSING"] {
+        let mut invalid = cfg.clone();
+        invalid
+            .shares
+            .insert(key.into(), crate::config::ShareTarget::local());
+        assert!(invalid.validate().is_err());
+    }
+    for change in 0..3 {
+        let mut invalid = cfg.clone();
+        let item = invalid.secrets.get_mut("A_TOKEN").unwrap();
+        match change {
+            0 => item.manual = true,
+            1 => item.expires = Some("2099-01-01".into()),
+            _ => item.environment = Some("dev".into()),
+        }
+        assert!(invalid.validate().is_err());
+    }
+}
